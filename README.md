@@ -58,7 +58,6 @@ python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
 | `--force` | 关 | 允许单次盲扫超过 65536 个地址 |
 | `--dry-run` | 关 | 只算地址数，不联网；耗时随地址数涨（/12 约 12 秒） |
 | `--no-preflight` | 关 | 跳过跑前的探测链路预检 |
-| `--no-geo` | 关 | 跳过通过 IP 的定位查询 |
 | `--overwrite` | 关 | 允许覆盖已存在的输出文件 |
 | `--quiet` | 关 | 只打汇总，不逐行打印 |
 
@@ -74,16 +73,17 @@ python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
 
 每行结果的字段：`ip`、`ok`、`exit_ip`（trace 里 CF 看到的出口 IP）、
 `exit_colo`（CF 边缘节点）、`exit_loc`（trace 里 `loc=` 的国家码）、
-`us`（该候选 IP 自身定位是不是美国：true / false / null）、
-`geo_country`、`probe_ms`、`elapsed_ms`（总耗时，含重试）、`attempts`、`error`。
+`us`（出口在美国：`loc=` 是 `US` 为 true，否则 false；没有 `loc=` 时为 null）、
+`probe_ms`、`elapsed_ms`（总耗时，含重试）、`attempts`、`error`。
 
 通过的 IP 按探测耗时排，快的更优。单次通过只是快照，长期稳不稳要多测几次。
 
 ### 美国口径
 
-这里的“美国”是指候选 IP 自身的地理位置。通过的 IP 各查一次定位（ip-api，
-不用 key），国家码是 `US` 才算美国，记进 `us_passed_ips`。定位查不到的
-`us` 为 `null`，不算也不否认。用 `--no-geo` 可跳过定位查询。
+这里的“美国”是指出口在美国：trace 里 `loc=` 是 `US` 才算美国，记进
+`us_passed_ips`。`loc=` 是 CF 边缘节点的国家码，Worker 上游真正落地看的是
+出口，不是候选 IP 自身的位置。不再查候选 IP 自身的定位，不调任何第三方定位
+服务。没有 `loc=` 的 `us` 为 `null`，不算也不否认。
 
 ## 安全
 
