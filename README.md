@@ -1,127 +1,109 @@
 # proxyip-scanner
 
-Independent ProxyIP scanner / validator for Cloudflare Workers.
+给 Cloudflare Workers 用的独立 ProxyIP 扫描 / 验证工具。
 
-It finds IP addresses that can relay traffic through Cloudflare's edge — the
-"ProxyIP" addresses you can use as a Worker upstream — by probing each
-candidate directly. No checker service, no API quota, no third-party
-dependency.
+它直接探测每个候选 IP，找出能把流量中转到 Cloudflare 边缘的地址——也就是能当
+Worker 上游用的“ProxyIP”。不依赖任何 checker 服务，没有 API 额度，不依赖第三方。
 
-## How it verifies a ProxyIP
+## 怎么验一个 ProxyIP
 
-For each candidate IP, the script:
+对每个候选 IP，脚本做三件事：
 
-1. Opens a direct TCP + TLS connection to `candidate:443`, with SNI set to
-   `speed.cloudflare.com`.
-2. Sends `GET /cdn-cgi/trace` with `Host: speed.cloudflare.com`.
-3. Parses the response for `ip=` / `colo=` / `loc=`.
+1. 直连 `候选 IP:443` 做 TLS 握手，SNI 填 `speed.cloudflare.com`。
+2. 发 `GET /cdn-cgi/trace`，Host 填 `speed.cloudflare.com`。
+3. 解析返回里的 `ip=` / `colo=` / `loc=`。
 
-A candidate **passes** only if the response contains a `colo=` line — that
-means the IP genuinely relayed the request to a Cloudflare edge datacenter
-and returned a real Cloudflare trace response. Just having port 443 open,
-or presenting any certificate, is not enough. A candidate serving its own
-certificate (a router admin page, a random web server, …) fails the TLS
-hostname check and is rejected.
+只有返回里有 `colo=` 这一行才算**通过**——这说明该 IP 真把请求中转到了某个
+Cloudflare 边缘节点、拿到了真实的 CF trace 响应。只看 443 端口开没开、只看证书、
+只看 server 头，都不够。候选 IP 上如果是自己的证书（路由器后台、随便一个网站……），
+TLS 验主机名那步就过不去，直接判失败。
 
-This is the same verdict logic as
-[cmliu/CF-Workers-CheckProxyIP](https://github.com/cmliu/CF-Workers-CheckProxyIP)'s
-`/check` endpoint (TCP → TLS → HTTP → check the response), except the probe
-runs from the scanning machine itself instead of from a Worker. A passing IP
-is a third-party reverse-proxy "preferred IP" you can feed to a subscription
-generator as a Worker upstream.
+这个判定口径跟
+[cmliu/CF-Workers-CheckProxyIP](https://github.com/cmliu/CF-Workers-CheckProxyIP)
+的 `/check` 接口是一样的（TCP → TLS → HTTP → 验响应），区别只是探测点从
+Workers 换成了扫描机本机直连。通过的 IP 就是第三方反代“优选 IP”，可以喂给订阅
+生成器当 Worker 上游。
 
-## Requirements
+## 环境要求
 
-- Python 3.10+, standard library only (asyncio + ssl). No pip installs.
-- A machine with direct outbound internet access (raw TCP to arbitrary
-  IPs on port 443). A disposable overseas VPS / container works; your home
-  broadband, office network, or production server does not belong here.
+- Python 3.10+，只用标准库（asyncio + ssl），不用装任何包。
+- 一台能直接对外联网的机器（能直连任意 IP 的 443 端口）。一次性海外小鸡 / 容器
+  就行；家里宽带、办公室网络、生产服务器不适合干这个。
 
-## Usage
+## 用法
 
 ```bash
-# Validate a list of candidate IPs (one per line)
+# 验一批现成候选 IP（每行一个）
 python3 proxyip-verify.py --candidates us-candidates.txt --out us-verified.json
 
-# Scan one CIDR range (a /24 = 254 hosts)
+# 盲扫一个段（一个 /24 = 254 个地址）
 python3 proxyip-verify.py --scan-cidr 44.33.1.0/24 --out trial.json
 
-# Only count addresses, no network
+# 只算地址数，不联网
 python3 proxyip-verify.py --scan-cidr 45.32.0.0/16 --dry-run
 
-# Validate only the first 200 candidates
+# 只验前 200 个候选
 python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
 ```
 
-### Options
+### 参数
 
-| Flag | Default | Meaning |
-| ---- | ------- | ------- |
-| `--candidates FILE` | — | Candidate IP file, one IP per line |
-| `--scan-cidr CIDR` | — | CIDR range to scan (e.g. `44.33.1.0/24`) |
-| `--out FILE` | `proxyip-verified.json` | Summary JSON output |
-| `--limit N` | 0 (all) | Only check the first N |
-| `--workers N` | 50 | Concurrency (asyncio). Keep it modest |
-| `--timeout SEC` | 3 | Per-attempt timeout (connect + TLS + read) |
-| `--retries N` | 1 | Retries for timeout / connection errors only |
-| `--force` | off | Allow a single scan over 65,536 addresses |
-| `--dry-run` | off | Count addresses only, no network |
-| `--no-preflight` | off | Skip the pre-run probe health check |
-| `--no-geo` | off | Skip the geolocation lookup for passing IPs |
-| `--overwrite` | off | Allow overwriting an existing output file |
-| `--quiet` | off | Print only the summary, not each row |
+| 参数 | 默认值 | 说明 |
+| ---- | ------ | ---- |
+| `--candidates 文件` | — | 候选 IP 文件，每行一个 IP |
+| `--scan-cidr CIDR` | — | 要盲扫的段，如 `44.33.1.0/24` |
+| `--out 文件` | `proxyip-verified.json` | 汇总 JSON 输出路径 |
+| `--limit N` | 0（全部） | 只验前 N 个 |
+| `--workers N` | 50 | 并发数（asyncio），别调太高 |
+| `--timeout 秒` | 3 | 每次探测超时（连接 + TLS + 读响应） |
+| `--retries N` | 1 | 只对超时 / 连接类错误重试 |
+| `--force` | 关 | 允许单次盲扫超过 65536 个地址 |
+| `--dry-run` | 关 | 只算地址数，不联网 |
+| `--no-preflight` | 关 | 跳过跑前的探测链路预检 |
+| `--no-geo` | 关 | 跳过通过 IP 的定位查询 |
+| `--overwrite` | 关 | 允许覆盖已存在的输出文件 |
+| `--quiet` | 关 | 只打汇总，不逐行打印 |
 
-One run is capped at 65,536 addresses (a /16) unless `--force` is given.
-Private / reserved / multicast addresses and Cloudflare's own IP ranges are
-always skipped — a Cloudflare-owned IP is the opposite of what this looks
-for, and probing it is both useless and a good way to attract abuse reports.
+单次盲扫上限 65536 个地址（一个 /16），不加 `--force` 不让超。保留 / 私有 /
+组播地址段和 CF 自家段永远跳过——CF 自己的 IP 正好是这工具不要找的目标，
+探它既没用、还容易招滥用投诉。
 
-## Output
+## 输出
 
-- `<out>.json` — summary: `checked` / `passed` / `us_passed`,
-  `passed_ips`, `us_passed_ips`, and the full `results` array, sorted with
-  passes first and fastest probe first.
-- `<out>.jsonl` — one JSON object per IP, appended as each check finishes,
-  so a killed run still keeps everything it already completed.
+- `<out>.json`——汇总：`checked` / `passed` / `us_passed`、`passed_ips`、
+  `us_passed_ips`，以及完整的 `results` 数组（通过的在前、同组内按探测耗时从小到大排）。
+- `<out>.jsonl`——逐行 JSON，每验完一个追加一行，中途被杀也丢不了已验完的。
 
-Each result row carries: `ip`, `ok`, `exit_ip` (the IP Cloudflare saw),
-`exit_colo` (the edge datacenter), `exit_loc` (the `loc=` country code),
-`us` (whether the candidate IP itself geolocates to the US: true / false /
-null), `geo_country`, `probe_ms`, `elapsed_ms` (total incl. retries),
-`attempts`, and `error`.
+每行结果的字段：`ip`、`ok`、`exit_ip`（trace 里 CF 看到的出口 IP）、
+`exit_colo`（CF 边缘节点）、`exit_loc`（trace 里 `loc=` 的国家码）、
+`us`（该候选 IP 自身定位是不是美国：true / false / null）、
+`geo_country`、`probe_ms`、`elapsed_ms`（总耗时，含重试）、`attempts`、`error`。
 
-Passing IPs are ranked by probe time — faster is better. A single pass is a
-snapshot; re-check an IP a few times before trusting it long-term.
+通过的 IP 按探测耗时排，快的更优。单次通过只是快照，长期稳不稳要多测几次。
 
-### US filtering
+### 美国口径
 
-"US" here means the candidate IP's own geolocation. Passing IPs are looked
-up once each via ip-api (free, no key) and only count as US when the country
-code is `US`. If the lookup fails, `us` is `null` — neither counted nor
-denied. Use `--no-geo` to skip the lookup entirely.
+这里的“美国”是指候选 IP 自身的地理位置。通过的 IP 各查一次定位（ip-api，
+免费、不用 key），国家码是 `US` 才算美国，记进 `us_passed_ips`。定位查不到的
+`us` 为 `null`，不算也不否认。用 `--no-geo` 可跳过定位查询。
 
-## Safety
+## 安全
 
-- Only run this from a disposable machine you are allowed to scan from.
-  Read that provider's terms first — many forbid scanning, and abuse
-  complaints can get the machine (or the account) terminated.
-- Never run it from your home broadband, your production server, or a
-  shared machine you care about.
-- Keep concurrency modest (the default 50 is already plenty) and scan one
-  range at a time. A /24 takes under a minute; a /16 is hours — split it.
-- Before each run the script pre-flights the probe chain (direct trace to
-  `speed.cloudflare.com`, then a known-good control IP). If the pre-flight
-  fails it exits with code 3 and writes nothing, instead of producing a
-  plausible-looking `0/N`.
+- 只在你有权扫描的一次性机器上跑。跑之前先看那家服务商的使用条款——很多禁扫，
+  滥用投诉可能导致机器（甚至账号）被封。
+- 别在家里宽带、生产服务器、或任何你舍不得的共享机器上跑。
+- 并发别拉太高（默认 50 已经够用），一次只扫一个段。一个 /24 不到一分钟；
+  一个 /16 是几小时的活，拆开跑。
+- 每次跑之前脚本先预检探测链路（直连 `speed.cloudflare.com` 拿一次 trace，
+  再用已知通过的对照 IP 走一遍候选探测）。预检不过直接退出（exit 3），不写文件，
+  不会产出一份看着正常的 `0/N`。
 
-Exit codes: `0` ok, `2` input / usage error, `3` probe chain unavailable
-(pre-flight failed), `130` interrupted by Ctrl-C (partial summary still
-written).
+退出码：`0` 正常，`2` 输入 / 用法错误，`3` 探测链路不通（预检失败，本轮未开始），
+`130` 被 Ctrl-C 中断（汇总已写已验完的部分）。
 
-## Origin
+## 来历
 
-Built by reverse-engineering the probe logic of cmliu's checker and the
-independent scanners that do the same job directly (FarelRA's
-`proxyip-tracker`, GodScanner, jasonrong0130's `proxyip-scanner`), then
-implemented as a standalone script. It calls no checker and no third-party
-API except ip-api for the optional geolocation of passing IPs.
+先逆向了 cmliu 的 checker 的探测逻辑，又看了几个同类独立扫描器
+（FarelRA 的 `proxyip-tracker`、GodScanner、jasonrong0130 的 `proxyip-scanner`），
+再自己写成独立脚本。它不调任何 checker，也不调任何第三方 API——除了给通过的
+IP 查定位时调一次 ip-api。
