@@ -27,7 +27,7 @@ from itertools import islice
 # TLS SNI 与 HTTP Host：只用 Cloudflare 自己的域名当探针目标，不依赖第三方
 CLOUDFLARE_HOST = "speed.cloudflare.com"
 CLOUDFLARE_PORT = 443
-DEFAULT_TIMEOUT = 3          # 每次操作的超时（秒）：连接、发请求、每段读取各限一次
+DEFAULT_TIMEOUT = 3          # 每次探测的总超时（秒）：连接、发请求、读取共用
 DEFAULT_RETRIES = 1
 DEFAULT_WORKERS = 50         # asyncio 并发数
 CONTROL_IP = "107.148.118.151"  # 已知通过的对照 IP，预检探测链路用
@@ -101,23 +101,29 @@ def _parse_trace(data):
 
 async def _probe_once(host, timeout):
     """一次独立探测：连 host:443（SNI=speed.cloudflare.com），GET /cdn-cgi/trace。
+    整轮探测共用 timeout 秒（连接、发请求、读取加起来），超时即判超时失败。
     返回 (ok, fields, retryable, error)。fields 仅 ok 时有值。"""
-    t0 = time.time()
+    t0 = time.monotonic()  # 单调钟：截止与耗时都不受系统时钟拨动影响
+    deadline = t0 + timeout
     writer = None
+
+    def _remaining():
+        return max(0.0, deadline - time.monotonic())
+
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, CLOUDFLARE_PORT, ssl=_ssl_ctx,
                                     server_hostname=CLOUDFLARE_HOST),
-            timeout=timeout)
+            timeout=_remaining())
         req = (f"GET /cdn-cgi/trace HTTP/1.1\r\n"
                f"Host: {CLOUDFLARE_HOST}\r\n"
                f"Connection: close\r\n\r\n")
         writer.write(req.encode())
-        await asyncio.wait_for(writer.drain(), timeout=timeout)
+        await asyncio.wait_for(writer.drain(), timeout=_remaining())
         data = b""
         while True:
             chunk = await asyncio.wait_for(reader.read(READ_CHUNK),
-                                           timeout=timeout)
+                                           timeout=_remaining())
             if not chunk:
                 break
             data += chunk
@@ -139,11 +145,12 @@ async def _probe_once(host, timeout):
     finally:
         if writer is not None:
             try:
+                # 只发关闭，不等对端：wait_closed() 要等对端关连接才回，
+                # 静默对端会无限拖住本任务；close() 后传输层在后台自行关闭
                 writer.close()
-                await writer.wait_closed()
             except Exception:  # noqa: BLE001 - 关闭失败不影响判定
                 pass
-    probe_ms = round((time.time() - t0) * 1000)
+    probe_ms = round((time.monotonic() - t0) * 1000)
     fields, err = _parse_trace(data)
     if err:
         return False, None, False, err
@@ -266,6 +273,22 @@ def expand_cidr(net, limit=0):
     return ips, skipped
 
 
+def count_cidr(net, limit=0):
+    """数已过滤的主机地址数，不展开地址表（dry-run 用，大段也不吃内存）。
+    与 expand_cidr 同一套过滤、同一个 limit 语义。返回 (count, skipped)。"""
+    count = 0
+    skipped = 0
+    hosts = net.hosts()
+    if limit:
+        hosts = islice(hosts, limit)
+    for ip in hosts:
+        if skip_reason(ip):
+            skipped += 1
+            continue
+        count += 1
+    return count, skipped
+
+
 def _sort_key(r):
     # 通过在前；同组内按探测耗时从小到大；无探测耗时的排在同组最后（未知≠最快）
     ms = r.get("probe_ms")
@@ -299,7 +322,7 @@ def main():
     ap.add_argument("--out", default="proxyip-verified.json", help="结果 JSON 输出路径")
     ap.add_argument("--limit", type=int, default=0, help="只验前 N 个（0=全部；--scan-cidr 时指前 N 个主机地址）")
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="并发数，默认 50")
-    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="每次操作超时秒数，默认 3")
+    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="每次探测总超时秒数，默认 3")
     ap.add_argument("--force", action="store_true", help="允许单次盲扫超过 65536 个地址")
     ap.add_argument("--dry-run", action="store_true", help="只算地址数，不联网")
     ap.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="超时/连接类失败重试次数，默认 1，0=不重试")
@@ -337,6 +360,14 @@ def main():
                   file=sys.stderr)
             return 2
         mode = "scan-cidr"
+        if args.dry_run:
+            # dry-run 只计数，不展开地址表：大段也不会吃内存
+            n, skipped = count_cidr(net, limit=args.limit)
+            if skipped:
+                print(f"跳过保留/私有/CF 自家段地址：{skipped} 个", file=sys.stderr)
+            print(f"模式={mode} 待验={n} 并发={args.workers} 超时={args.timeout}s", flush=True)
+            print("dry-run：不联网，只算数。", flush=True)
+            return 0
         ips, skipped = expand_cidr(net, limit=args.limit)
         if skipped:
             print(f"跳过保留/私有/CF 自家段地址：{skipped} 个", file=sys.stderr)
