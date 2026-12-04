@@ -433,7 +433,6 @@ class TestCfIpv6Skip(unittest.TestCase):
 
 class TestControlIp(unittest.TestCase):
     """--control-ip 让预检的对照 IP 可覆盖（默认 107.148.118.151）。"""
-
     def _run_main(self, extra):
         recorded = {}
 
@@ -479,6 +478,227 @@ class TestControlIp(unittest.TestCase):
                 pv.preflight(3, control_ip="203.0.113.99"))
         self.assertEqual(status, "ok")
         self.assertEqual(calls, [pv.CLOUDFLARE_HOST, "203.0.113.99"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestResume(unittest.TestCase):
+    """--resume 断点续跑：读已有 .jsonl 跳过已验目标，追加写，汇总按新旧合并。"""
+
+    def _row(self, ip, port=443, ok=True, us=True):
+        return {"ip": ip, "port": port, "ok": ok, "exit_ip": ip,
+                "exit_colo": "SJC", "exit_loc": "US" if us else "JP",
+                "us": us if ok else None, "probe_ms": 1, "elapsed_ms": 1,
+                "attempts": 1, "error": None}
+
+    def _write_jsonl(self, path, rows):
+        with open(path, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    def _run_main_resume(self, d, cand_text, jsonl_rows=None, jsonl_raw=None,
+                         extra=None, make_rows=None):
+        """跑一次 main()：候选文件 + 可选已有 .jsonl，_scan 用假的（按目标造行并写 jfp）。
+        返回 (rc, captured_targets, out_json, out_jsonl)。"""
+        cand = os.path.join(d, "c.txt")
+        with open(cand, "w", encoding="utf-8") as f:
+            f.write(cand_text)
+        out = os.path.join(d, "out.json")
+        out_jsonl = os.path.join(d, "out.jsonl")
+        if jsonl_rows is not None:
+            self._write_jsonl(out_jsonl, jsonl_rows)
+        if jsonl_raw is not None:
+            with open(out_jsonl, "w", encoding="utf-8") as f:
+                f.write(jsonl_raw)
+        captured = {}
+
+        async def fake_scan(*args, **kwargs):
+            targets = args[0]
+            jfp = args[5]
+            results = kwargs.get("results")
+            captured["targets"] = list(targets)
+            for host, port in targets:
+                row = (make_rows or {}).get((host, port)) or self._row(host, port)
+                results.append(row)
+                jfp.write(json.dumps(row, ensure_ascii=False) + "\n")
+                jfp.flush()
+
+        argv = ["proxyip-verify.py", "--candidates", cand, "--out", out,
+                "--no-preflight", "--quiet", "--resume"] + (extra or [])
+        with mock.patch.object(pv, "_scan", fake_scan):
+            with mock.patch.object(sys, "argv", argv):
+                rc = pv.main()
+        return rc, captured.get("targets"), out, out_jsonl
+
+    def test_load_resume_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "r.jsonl")
+            rows = [self._row("45.33.1.1"), self._row("45.33.1.2", port=8443)]
+            self._write_jsonl(p, rows)
+            got_rows, seen = pv._load_resume_rows(p)
+            self.assertEqual(len(got_rows), 2)
+            self.assertEqual(seen, {("45.33.1.1", 443), ("45.33.1.2", 8443)})
+
+    def test_load_resume_rows_empty_and_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "empty.jsonl")
+            open(p, "w", encoding="utf-8").close()
+            rows, seen = pv._load_resume_rows(p)
+            self.assertEqual((rows, seen), ([], set()))
+            rows, seen = pv._load_resume_rows(os.path.join(d, "nope.jsonl"))
+            self.assertEqual((rows, seen), ([], set()))
+
+    def test_load_resume_rows_skips_corrupt_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "bad.jsonl")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("not json at all\n")
+                f.write('{"no_ip": 1}\n')
+                f.write(json.dumps(self._row("45.33.1.1")) + "\n")
+                f.write('{"ip": 1}\n')
+                f.write("\n")
+            rows, seen = pv._load_resume_rows(p)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["ip"], "45.33.1.1")
+            self.assertEqual(seen, {("45.33.1.1", 443)})
+
+    def test_resume_skips_verified_and_appends(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = [self._row("45.33.1.1"), self._row("45.33.1.2")]
+            rc, targets, out, out_jsonl = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n45.33.1.3\n", jsonl_rows=old)
+            self.assertEqual(rc, 0)
+            # 只验没验过的那一个
+            self.assertEqual(targets, [("45.33.1.3", 443)])
+            # .jsonl：旧两行原样保留，再追加一行新的
+            with open(out_jsonl, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertEqual([json.loads(x)["ip"] for x in lines],
+                             ["45.33.1.1", "45.33.1.2", "45.33.1.3"])
+
+    def test_resume_summary_merges_old_and_new(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = [self._row("45.33.1.1", ok=True, us=True),
+                   self._row("45.33.1.2", ok=False, us=False)]
+            rc, _t, out, _j = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n45.33.1.3\n", jsonl_rows=old,
+                make_rows={("45.33.1.3", 443): self._row("45.33.1.3", ok=True, us=True)})
+            self.assertEqual(rc, 0)
+            with open(out, encoding="utf-8") as f:
+                summary = json.load(f)
+            self.assertEqual(summary["checked"], 3)
+            self.assertEqual(summary["passed"], 2)
+            self.assertEqual(summary["us_passed"], 2)
+            self.assertEqual(summary["passed_ips"], ["45.33.1.1", "45.33.1.3"])
+            self.assertEqual(len(summary["results"]), 3)
+
+    def test_resume_ignores_non_target_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = [self._row("9.9.9.9"), self._row("45.33.1.1")]
+            rc, targets, out, out_jsonl = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n", jsonl_rows=old)
+            self.assertEqual(rc, 0)
+            # 9.9.9.9 不在本次目标里，不应导致 45.33.1.2 被误跳
+            self.assertEqual(targets, [("45.33.1.2", 443)])
+            # 汇总只算本次目标：9.9.9.9 不进汇总；.jsonl 本身只追加不删，那行还在
+            with open(out, encoding="utf-8") as f:
+                summary = json.load(f)
+            self.assertEqual(summary["checked"], 2)
+            self.assertNotIn("9.9.9.9", summary["passed_ips"])
+            with open(out_jsonl, encoding="utf-8") as f:
+                self.assertEqual(len(f.read().splitlines()), 3)
+
+    def test_resume_retry_failed_reverifies_failed(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = [self._row("45.33.1.1", ok=True, us=True),
+                   self._row("45.33.1.2", ok=False, us=False)]
+            # 45.33.1.1 通过（跳过），45.33.1.2 失败（重验，这次通过），45.33.1.3 新的
+            rc, targets, out, out_jsonl = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n45.33.1.3\n", jsonl_rows=old,
+                extra=["--retry-failed"],
+                make_rows={("45.33.1.2", 443): self._row("45.33.1.2", ok=True, us=True),
+                          ("45.33.1.3", 443): self._row("45.33.1.3", ok=True, us=False)})
+            self.assertEqual(rc, 0)
+            # 只跳过通过的 45.33.1.1，失败的 45.33.1.2 重验
+            self.assertEqual(targets, [("45.33.1.2", 443), ("45.33.1.3", 443)])
+            # .jsonl 只追加：旧 2 行 + 新 2 行 = 4 行（旧失败行还在文件里）
+            with open(out_jsonl, encoding="utf-8") as f:
+                self.assertEqual(len(f.read().splitlines()), 4)
+            # 汇总：同一个 (ip, port) 以最新一行为准，45.33.1.2 只算一次、且是新通过的那行
+            with open(out, encoding="utf-8") as f:
+                summary = json.load(f)
+            self.assertEqual(summary["checked"], 3)
+            self.assertEqual(summary["passed"], 3)
+            self.assertEqual(summary["passed_ips"],
+                             ["45.33.1.1", "45.33.1.2", "45.33.1.3"])
+
+    def test_resume_without_retry_failed_still_skips_failed(self):
+        # 不加 --retry-failed 时，失败行照样跳过（行为不变）
+        with tempfile.TemporaryDirectory() as d:
+            old = [self._row("45.33.1.1", ok=False, us=False)]
+            rc, targets, _o, _j = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n", jsonl_rows=old)
+            self.assertEqual(rc, 0)
+            self.assertEqual(targets, [("45.33.1.2", 443)])
+
+    def test_retry_failed_without_resume_rejected(self):
+        # --retry-failed 须与 --resume 一起用，单用报错
+        with tempfile.TemporaryDirectory() as d:
+            cand = os.path.join(d, "c.txt")
+            with open(cand, "w", encoding="utf-8") as f:
+                f.write("45.33.1.1\n")
+            out = os.path.join(d, "out.json")
+            argv = ["proxyip-verify.py", "--candidates", cand, "--out", out,
+                    "--no-preflight", "--quiet", "--retry-failed"]
+            with mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit):
+                    pv.main()
+
+    def test_resume_empty_and_corrupt_jsonl_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 空文件
+            rc, targets, _o, _j = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n", jsonl_raw="")
+            self.assertEqual(rc, 0)
+            self.assertEqual(targets, [("45.33.1.1", 443), ("45.33.1.2", 443)])
+        with tempfile.TemporaryDirectory() as d:
+            # 损坏行混在里面：坏行跳过，合法行照常用来跳过
+            raw = ("not json\n{\"no_ip\": 1}\n"
+                   + json.dumps(self._row("45.33.1.1")) + "\n")
+            rc, targets, _o, _j = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n", jsonl_raw=raw)
+            self.assertEqual(rc, 0)
+            self.assertEqual(targets, [("45.33.1.2", 443)])
+
+    def test_resume_bypasses_overwrite_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            # out.json 已存在；--resume 不应被拒绝覆盖
+            cand = os.path.join(d, "c.txt")
+            with open(cand, "w", encoding="utf-8") as f:
+                f.write("45.33.1.1\n")
+            out = os.path.join(d, "out.json")
+            with open(out, "w", encoding="utf-8") as f:
+                f.write("{}")
+            out_jsonl = os.path.join(d, "out.jsonl")
+            self._write_jsonl(out_jsonl, [self._row("45.33.1.1")])
+
+            async def fake_scan(*args, **kwargs):
+                return None
+
+            argv = ["proxyip-verify.py", "--candidates", cand, "--out", out,
+                    "--no-preflight", "--quiet", "--resume"]
+            with mock.patch.object(pv, "_scan", fake_scan):
+                with mock.patch.object(sys, "argv", argv):
+                    self.assertEqual(pv.main(), 0)
+            # 不用 --resume 时，原有拒绝覆盖行为不变
+            argv = ["proxyip-verify.py", "--candidates", cand, "--out", out,
+                    "--no-preflight", "--quiet"]
+            with mock.patch.object(pv, "_scan", fake_scan):
+                with mock.patch.object(sys, "argv", argv):
+                    self.assertEqual(pv.main(), 2)
 
 
 if __name__ == "__main__":
