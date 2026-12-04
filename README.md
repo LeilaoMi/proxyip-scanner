@@ -53,10 +53,10 @@ python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
 | `--out 文件` | `proxyip-verified.json` | 汇总 JSON 输出路径 |
 | `--limit N` | 0（全部） | 只验前 N 个 |
 | `--workers N` | 50 | 并发数（asyncio） |
-| `--timeout 秒` | 3 | 每次操作超时（连接、发请求、每段读取各限 3 秒） |
+| `--timeout 秒` | 3 | 每次探测总共限 3 秒（连接、发请求、读取共用） |
 | `--retries N` | 1 | 只对超时 / 连接类错误重试 |
 | `--force` | 关 | 允许单次盲扫超过 65536 个地址 |
-| `--dry-run` | 关 | 只算地址数，不联网 |
+| `--dry-run` | 关 | 只算地址数，不联网；耗时随地址数涨（/12 约 12 秒） |
 | `--no-preflight` | 关 | 跳过跑前的探测链路预检 |
 | `--no-geo` | 关 | 跳过通过 IP 的定位查询 |
 | `--overwrite` | 关 | 允许覆盖已存在的输出文件 |
