@@ -20,8 +20,6 @@ import os
 import ssl
 import sys
 import time
-import urllib.error
-import urllib.request
 from itertools import islice
 
 # TLS SNI 与 HTTP Host：只用 Cloudflare 自己的域名当探针目标，不依赖第三方
@@ -74,7 +72,7 @@ def _is_retryable_text(text):
 
 def _blank_row(ip, t0):
     return {"ip": ip, "ok": False, "exit_ip": None, "exit_colo": None,
-            "exit_loc": None, "us": None, "geo_country": None,
+            "exit_loc": None, "us": None,
             "probe_ms": None,
             "elapsed_ms": round((time.time() - t0) * 1000), "error": None}
 
@@ -157,24 +155,10 @@ async def _probe_once(host, timeout):
     return True, {"fields": fields, "probe_ms": probe_ms}, False, None
 
 
-def _geo_lookup(ip, timeout=5):
-    """查候选 IP 的定位国家码（ip-api，免费、无 key）。失败返回 None，不报错。"""
-    try:
-        url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
-        req = urllib.request.Request(url, headers={"User-Agent": "proxyip-verify"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            d = json.load(r)
-    except Exception:  # noqa: BLE001 - 定位查不到只记 unknown，不让它炸掉整行
-        return None
-    if not isinstance(d, dict) or d.get("status") != "success":
-        return None
-    return d.get("countryCode")
-
-
-async def check_one(ip, timeout, retries, want_geo):
+async def check_one(ip, timeout, retries):
     """独立探测验一个 IP；超时/连接类失败按 retries 重试，返回一行结果。
     elapsed_ms 是该 IP 验证的总耗时（含重试与退避等待）。
-    通过的 IP 若要定位，在通过后查一次 ip-api（只查通过的）。"""
+    us 按出口算：trace 里 loc= 是 US 为 true，否则 false；没有 loc= 时为 null。"""
     t0 = time.time()
     attempts = 0
     row = None
@@ -183,12 +167,14 @@ async def check_one(ip, timeout, retries, want_geo):
         ok, res, retryable, err = await _probe_once(ip, timeout)
         if ok:
             fields = res["fields"]
+            loc = fields.get("loc")
             row = _blank_row(ip, t0)
             row.update({
                 "ok": True,
                 "exit_ip": fields.get("ip"),
                 "exit_colo": fields.get("colo"),
-                "exit_loc": fields.get("loc"),
+                "exit_loc": loc,
+                "us": (loc == "US") if loc else None,
                 "probe_ms": res["probe_ms"],
                 "error": None,
             })
@@ -198,11 +184,6 @@ async def check_one(ip, timeout, retries, want_geo):
             row["error"] = err or "未通过（无详情）"
             break
         await asyncio.sleep(0.5 * attempts)
-    if row["ok"] and want_geo:
-        # 只查通过的；to_thread 避免阻塞事件循环
-        country = await asyncio.to_thread(_geo_lookup, ip)
-        row["geo_country"] = country
-        row["us"] = (country == "US") if country else None
     row["attempts"] = attempts
     row["elapsed_ms"] = round((time.time() - t0) * 1000)
     return row
@@ -295,14 +276,14 @@ def _sort_key(r):
     return (not r["ok"], ms is None, ms if ms is not None else 0)
 
 
-async def _scan(ips, timeout, retries, workers, want_geo, quiet, jfp):
-    """asyncio 并发扫完 ips；每完成一个写一行 jsonl。返回 results 列表。"""
+async def _scan(ips, timeout, retries, workers, quiet, jfp, results):
+    """asyncio 并发扫完 ips；每完成一个写一行 jsonl，并追加到共享的 results 列表。
+    中断（Ctrl-C）时，已验完的行已经在 results 里，调用方直接用它写汇总。"""
     sem = asyncio.Semaphore(workers)
-    results = []
 
     async def one(ip):
         async with sem:
-            row = await check_one(ip, timeout, retries, want_geo)
+            row = await check_one(ip, timeout, retries)
         results.append(row)
         jfp.write(json.dumps(row, ensure_ascii=False) + "\n")
         jfp.flush()
@@ -328,7 +309,6 @@ def main():
     ap.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="超时/连接类失败重试次数，默认 1，0=不重试")
     ap.add_argument("--quiet", action="store_true", help="不逐行打印结果，只打汇总")
     ap.add_argument("--no-preflight", action="store_true", help="跳过跑前的探测链路预检")
-    ap.add_argument("--no-geo", action="store_true", help="跳过通过 IP 的定位查询（us 全为 null）")
     ap.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的输出文件")
     args = ap.parse_args()
     if args.workers < 1:
@@ -405,9 +385,8 @@ def main():
     results = []
     interrupted = False
     try:
-        results = asyncio.run(_scan(ips, args.timeout, args.retries,
-                                    args.workers, not args.no_geo,
-                                    args.quiet, jfp))
+        asyncio.run(_scan(ips, args.timeout, args.retries,
+                          args.workers, args.quiet, jfp, results=results))
     except KeyboardInterrupt:
         interrupted = True
         print("\n收到中断（Ctrl-C），把已验完的写入汇总。", file=sys.stderr)
