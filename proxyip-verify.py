@@ -336,6 +336,16 @@ def count_cidr(net, limit=0):
     return count, skipped
 
 
+def _resume_key(row):
+    """一行在续跑里的键：(ip, port)，port 缺失或非法时按 443 算。"""
+    port = row.get("port", CLOUDFLARE_PORT)
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = CLOUDFLARE_PORT
+    return (row["ip"], port)
+
+
 def _load_resume_rows(path):
     """读已有 .jsonl，返回 (rows, seen)：rows 是合法的行，seen 是已验过的 (ip, port) 集合。
     文件不存在、空文件、坏行（非 JSON、缺 ip、ip 不是字符串）都跳过，不抛异常。"""
@@ -356,12 +366,7 @@ def _load_resume_rows(path):
             if not isinstance(row, dict) or not isinstance(row.get("ip"), str):
                 continue
             rows.append(row)
-            port = row.get("port", CLOUDFLARE_PORT)
-            try:
-                port = int(port)
-            except (TypeError, ValueError):
-                port = CLOUDFLARE_PORT
-            seen.add((row["ip"], port))
+            seen.add(_resume_key(row))
     return rows, seen
 
 
@@ -422,6 +427,8 @@ def main():
     ap.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的输出文件")
     ap.add_argument("--resume", action="store_true",
                     help="断点续跑：读已有 .jsonl，跳过已验过的目标，追加写")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="与 --resume 一起用：续跑时只跳过通过的行，失败的重验")
     args = ap.parse_args()
     if args.workers < 1:
         ap.error("--workers 至少为 1")
@@ -431,6 +438,8 @@ def main():
         ap.error("--limit 不能为负数")
     if not 1 <= args.port <= 65535:
         ap.error("--port 须在 1–65535 之间")
+    if args.retry_failed and not args.resume:
+        ap.error("--retry-failed 须与 --resume 一起用")
     # 盲扫默认不重试（死 IP 每个耗约 6.5 秒）；候选模式默认重试 1 次
     retries = args.retries if args.retries is not None else (0 if args.scan_cidr else 1)
     if retries < 0:
@@ -476,9 +485,14 @@ def main():
     out_jsonl = (out_json[:-5] + ".jsonl") if out_json.endswith(".json") else (out_json + ".jsonl")
     # --resume：读已有 .jsonl，跳过已验过的目标（只跳过本次目标里已有的）
     prior_rows = []
+    resume_targets = None
     if args.resume and not args.dry_run:
         prior_rows, seen = _load_resume_rows(out_jsonl)
+        if args.retry_failed:
+            # 只跳过通过的行，失败的重验
+            seen = {_resume_key(r) for r in prior_rows if r.get("ok") is True}
         if prior_rows:
+            resume_targets = set(targets)
             kept = [t for t in targets if t not in seen]
             print(f"断点续跑：{out_jsonl} 已有 {len(prior_rows)} 行，"
                   f"跳过已验过的 {len(targets) - len(kept)} 个，"
@@ -524,8 +538,20 @@ def main():
     finally:
         jfp.close()
 
-    # --resume 时汇总按新旧全部行合并重算；interrupted 仍按本次运行算
-    all_rows = prior_rows + results
+    # 汇总只算本次目标：只并入 (ip, port) 属于本次目标的旧行；
+    # .jsonl 本身只追加不删，别的段的行留在文件里。--retry-failed 时
+    # 同一个 (ip, port) 以最新一行为准；interrupted 仍按本次运行算。
+    if resume_targets is not None:
+        merged_prior = [r for r in prior_rows
+                        if _resume_key(r) in resume_targets]
+    else:
+        merged_prior = prior_rows
+    all_rows = merged_prior + results
+    if args.retry_failed:
+        latest = {}
+        for r in all_rows:
+            latest[_resume_key(r)] = r
+        all_rows = list(latest.values())
     all_rows.sort(key=_sort_key)
     passed = [r for r in all_rows if r["ok"]]
     us_passed = [r for r in passed if r.get("us") is True]
