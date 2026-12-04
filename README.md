@@ -7,16 +7,17 @@ Worker 上游用的 ProxyIP。不调任何 checker 服务，没有 API 额度。
 
 ## 怎么验一个 ProxyIP
 
-对每个候选 IP，脚本做三件事：
+对每个候选目标，脚本做三件事：
 
-1. 直连候选 IP 的 443 端口做 TLS 握手，SNI 填 `speed.cloudflare.com`。
+1. 直连候选 IP 的端口（默认 443）做 TLS 握手，SNI 填 `speed.cloudflare.com`。
 2. 发 `GET /cdn-cgi/trace`，Host 填 `speed.cloudflare.com`。
-3. 解析返回里的 `ip=`、`colo=`、`loc=`。
+3. 验 HTTP 状态是 200，再解析返回里的 `ip=`、`colo=`、`loc=`。
 
-只有返回里有 `colo=` 这一行才算通过，这说明该 IP 真把请求中转到了某个
-Cloudflare 边缘节点、拿到了真实的 CF trace 响应。只看 443 端口开没开、只看证书、
+只有状态是 200、且返回里有 `colo=` 这一行才算通过，这说明该 IP 真把请求中转到了某个
+Cloudflare 边缘节点、拿到了真实的 CF trace 响应。只看端口开没开、只看证书、
 只看 server 头，都不够。候选 IP 上如果是自己的证书（路由器后台、随便一个网站），
-TLS 验主机名那步就过不去，直接判失败。
+TLS 验主机名那步就过不去，直接判失败；如果它只是个普通网站、返回 404 页面，
+状态码那步就拦下来了。
 
 这个判定口径跟 [cmliu/CF-Workers-CheckProxyIP](https://github.com/cmliu/CF-Workers-CheckProxyIP)
 的 `/check` 接口一样（TCP → TLS → HTTP → 验响应），区别只是探测点从
@@ -31,8 +32,11 @@ Workers 换成了扫描机本机直连。
 ## 用法
 
 ```bash
-# 验一批现成候选 IP（每行一个）
+# 验一批现成候选 IP（每行一个 IP 或 ip:port，IPv6 带端口写 [::1]:8443）
 python3 proxyip-verify.py --candidates us-candidates.txt --out us-verified.json
+
+# 验一批非 443 端口的候选（候选行没写端口的用 --port）
+python3 proxyip-verify.py --candidates alt-ports.txt --port 8443 --out alt.json
 
 # 盲扫一个段（一个 /24 = 254 个地址）
 python3 proxyip-verify.py --scan-cidr 44.33.1.0/24 --out trial.json
@@ -54,7 +58,8 @@ python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
 | `--limit N` | 0（全部） | 只验前 N 个 |
 | `--workers N` | 50 | 并发数（asyncio） |
 | `--timeout 秒` | 3 | 每次探测总共限 3 秒（连接、发请求、读取共用） |
-| `--retries N` | 1 | 只对超时 / 连接类错误重试 |
+| `--port 端口` | 443 | 探测端口；候选行没写端口时用这个 |
+| `--retries N` | 盲扫 0，候选 1 | 只对超时 / 连接类错误重试 |
 | `--force` | 关 | 允许单次盲扫超过 65536 个地址 |
 | `--dry-run` | 关 | 只算地址数，不联网；耗时随地址数涨（/12 约 12 秒） |
 | `--no-preflight` | 关 | 跳过跑前的探测链路预检 |
@@ -71,10 +76,13 @@ python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
   `us_passed_ips`、`results`、`interrupted`。`results` 数组通过的在前、同组内按探测耗时从小到大排。
 - `<out>.jsonl`：逐行 JSON，每验完一个追加一行，中途被杀也丢不了已验完的。
 
-每行结果的字段：`ip`、`ok`、`exit_ip`（trace 里 CF 看到的出口 IP）、
+每行结果的字段：`ip`、`port`、`ok`、`exit_ip`（trace 里 CF 看到的出口 IP）、
 `exit_colo`（CF 边缘节点）、`exit_loc`（trace 里 `loc=` 的国家码）、
 `us`（出口在美国：`loc=` 是 `US` 为 true，否则 false；没有 `loc=` 时为 null）、
 `probe_ms`、`elapsed_ms`（总耗时，含重试）、`attempts`、`error`。
+
+汇总里的 `passed_ips` / `us_passed_ips`：443 端口的记裸 IP，非 443 的记
+`ip:port`（IPv6 记 `[ip]:port`），拿去当 Worker 上游时直接照这个写。
 
 通过的 IP 按探测耗时排，快的更优。单次通过只是快照，长期稳不稳要多测几次。
 
@@ -91,6 +99,7 @@ python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
   滥用投诉可能导致机器甚至账号被封。
 - 别在家里宽带、生产服务器上跑。
 - 并发保持默认（50），一次只扫一个段。一个 /24 不到一分钟，一个 /16 是几小时的活，拆开跑。
+  扫描用固定 worker 池消费队列，不一次性建全部任务，大段也不会因任务对象吃内存。
 - 每次跑之前脚本先预检探测链路：直连 `speed.cloudflare.com` 拿一次 trace，
   再用已知通过的对照 IP 走一遍候选探测。直连通、对照未通过时只警告，继续跑。直连 trace 不通直接退出（exit 3），
   不写文件，不会产出一份看着正常的 `0/N`。

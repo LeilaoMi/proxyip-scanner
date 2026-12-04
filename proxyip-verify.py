@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """直接探测验证 ProxyIP 候选。
 
-对每个候选 IP 直连 443 做 TLS 握手（SNI=speed.cloudflare.com），再发
+对每个候选目标直连端口（默认 443）做 TLS 握手（SNI=speed.cloudflare.com），再发
 GET /cdn-cgi/trace，解析返回。返回里有 colo= 行才算通过，说明该 IP 真把
 请求中转到了 Cloudflare 边缘节点。只看端口开、只看证书、只看 server 头都不够。
 
@@ -26,7 +26,6 @@ from itertools import islice
 CLOUDFLARE_HOST = "speed.cloudflare.com"
 CLOUDFLARE_PORT = 443
 DEFAULT_TIMEOUT = 3          # 每次探测的总超时（秒）：连接、发请求、读取共用
-DEFAULT_RETRIES = 1
 DEFAULT_WORKERS = 50         # asyncio 并发数
 CONTROL_IP = "107.148.118.151"  # 已知通过的对照 IP，预检探测链路用
 # 单次盲扫地址数上限（不含 --force）；一个 /16 = 65534 个主机地址
@@ -70,15 +69,25 @@ def _is_retryable_text(text):
             or "reset" in t or "eof" in t)
 
 
-def _blank_row(ip, t0):
-    return {"ip": ip, "ok": False, "exit_ip": None, "exit_colo": None,
-            "exit_loc": None, "us": None,
+def _blank_row(ip, port, t0):
+    return {"ip": ip, "port": port, "ok": False, "exit_ip": None,
+            "exit_colo": None, "exit_loc": None, "us": None,
             "probe_ms": None,
             "elapsed_ms": round((time.time() - t0) * 1000), "error": None}
 
 
+def _fmt_target(host, port):
+    """汇总里通过 IP 的写法：443 记裸 IP，非 443 记 ip:port（IPv6 记 [ip]:port）。"""
+    if port == CLOUDFLARE_PORT:
+        return host
+    if ":" in host:
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
 def _parse_trace(data):
-    """解析 /cdn-cgi/trace 响应。返回 (fields, error)：fields 有 colo= 才算拿到 trace。"""
+    """解析 /cdn-cgi/trace 响应。返回 (fields, error)：fields 有 colo= 才算拿到 trace。
+    HTTP 状态非 200 判失败（对端可能是个普通网站，404 页面里恰好有 colo= 行）。"""
     try:
         text = data.decode("utf-8", errors="replace")
     except Exception as e:  # noqa: BLE001 - 解析失败即判未通过
@@ -86,6 +95,10 @@ def _parse_trace(data):
     sep = text.find("\r\n\r\n")
     if sep == -1:
         return None, "响应里没有找到 header/body 分隔"
+    status_line = text[:sep].split("\r\n", 1)[0]
+    parts = status_line.split()
+    if len(parts) < 2 or parts[1] != "200":
+        return None, f"HTTP 状态非 200：{status_line[:80]}"
     body = text[sep + 4:]
     fields = {}
     for line in body.splitlines():
@@ -97,8 +110,8 @@ def _parse_trace(data):
     return fields, None
 
 
-async def _probe_once(host, timeout):
-    """一次独立探测：连 host:443（SNI=speed.cloudflare.com），GET /cdn-cgi/trace。
+async def _probe_once(host, port, timeout):
+    """一次独立探测：连 host:port（SNI=speed.cloudflare.com），GET /cdn-cgi/trace。
     整轮探测共用 timeout 秒（连接、发请求、读取加起来），超时即判超时失败。
     返回 (ok, fields, retryable, error)。fields 仅 ok 时有值。"""
     t0 = time.monotonic()  # 单调钟：截止与耗时都不受系统时钟拨动影响
@@ -110,7 +123,7 @@ async def _probe_once(host, timeout):
 
     try:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, CLOUDFLARE_PORT, ssl=_ssl_ctx,
+            asyncio.open_connection(host, port, ssl=_ssl_ctx,
                                     server_hostname=CLOUDFLARE_HOST),
             timeout=_remaining())
         req = (f"GET /cdn-cgi/trace HTTP/1.1\r\n"
@@ -155,20 +168,20 @@ async def _probe_once(host, timeout):
     return True, {"fields": fields, "probe_ms": probe_ms}, False, None
 
 
-async def check_one(ip, timeout, retries):
-    """独立探测验一个 IP；超时/连接类失败按 retries 重试，返回一行结果。
-    elapsed_ms 是该 IP 验证的总耗时（含重试与退避等待）。
+async def check_one(host, port, timeout, retries):
+    """独立探测验一个目标（host:port）；超时/连接类失败按 retries 重试，返回一行结果。
+    elapsed_ms 是该目标验证的总耗时（含重试与退避等待）。
     us 按出口算：trace 里 loc= 是 US 为 true，否则 false；没有 loc= 时为 null。"""
     t0 = time.time()
     attempts = 0
     row = None
     while True:
         attempts += 1
-        ok, res, retryable, err = await _probe_once(ip, timeout)
+        ok, res, retryable, err = await _probe_once(host, port, timeout)
         if ok:
             fields = res["fields"]
             loc = fields.get("loc")
-            row = _blank_row(ip, t0)
+            row = _blank_row(host, port, t0)
             row.update({
                 "ok": True,
                 "exit_ip": fields.get("ip"),
@@ -180,7 +193,7 @@ async def check_one(ip, timeout, retries):
             })
             break
         if not retryable or attempts > retries:
-            row = _blank_row(ip, t0)
+            row = _blank_row(host, port, t0)
             row["error"] = err or "未通过（无详情）"
             break
         await asyncio.sleep(0.5 * attempts)
@@ -192,10 +205,10 @@ async def check_one(ip, timeout, retries):
 async def preflight(timeout):
     """预检探测链路。返回 (status, detail)：
     ok=链路通、对照片过；warn=直连 trace 通但对照未通过；down=直连 trace 不通。"""
-    ok, _res, _retry, err = await _probe_once(CLOUDFLARE_HOST, timeout)
+    ok, _res, _retry, err = await _probe_once(CLOUDFLARE_HOST, CLOUDFLARE_PORT, timeout)
     if not ok:
         return "down", f"直连 {CLOUDFLARE_HOST} 的 trace 不通：{err}"
-    ok2, _res2, _retry2, err2 = await _probe_once(CONTROL_IP, timeout)
+    ok2, _res2, _retry2, err2 = await _probe_once(CONTROL_IP, CLOUDFLARE_PORT, timeout)
     if ok2:
         return "ok", f"对照 {CONTROL_IP} 通过（探测链路正常）"
     return "warn", f"对照 {CONTROL_IP} 未通过（{err2}），直连 trace 正常"
@@ -210,32 +223,76 @@ def count_hosts(net):
     return net.num_addresses - 2
 
 
-def load_candidates(path):
-    """读候选文件：去重、跳过保留/私有与 CF 自家段。返回 (ips, stats)。"""
-    ips, seen, stats = [], set(), {"dup": 0, "skip": 0}
-    for line in open(path, encoding="utf-8"):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        try:
-            ip = ipaddress.ip_address(line.split()[0])
-        except ValueError:
-            print(f"跳过非法行: {line}", file=sys.stderr)
-            continue
-        reason = skip_reason(ip)
-        if reason:
-            print(f"跳过{reason}地址: {ip}", file=sys.stderr)
-            stats["skip"] += 1
-            continue
-        s = str(ip)
-        if s in seen:
-            stats["dup"] += 1
-            continue
-        seen.add(s)
-        ips.append(s)
+def _parse_port(s):
+    """端口 1–65535，非法返回 None。"""
+    try:
+        p = int(s)
+    except ValueError:
+        return None
+    if not 1 <= p <= 65535:
+        return None
+    return p
+
+
+def _parse_candidate_line(line, default_port):
+    """解析一行候选：IP 或 ip:port；IPv6 带端口用 [::1]:8443 记法；没写端口用 default_port。
+    返回 (host, port)，非法返回 (None, 原因)。"""
+    host, port = line, default_port
+    if line.startswith("["):
+        end = line.find("]")
+        if end < 0:
+            return None, "非法行（[ 未闭合）"
+        host = line[1:end]
+        rest = line[end + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                return None, "非法行（] 后不是端口）"
+            port = _parse_port(rest[1:])
+            if port is None:
+                return None, f"非法端口 {rest[1:]!r}"
+    elif line.count(":") >= 2:
+        host = line  # 裸 IPv6，没端口
+    elif ":" in line:
+        host, _, p = line.rpartition(":")
+        port = _parse_port(p)
+        if port is None:
+            return None, f"非法端口 {p!r}"
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return None, "非法行"
+    return host, port
+
+
+def load_candidates(path, default_port=443):
+    """读候选文件：去重、跳过保留/私有与 CF 自家段。
+    每行一个 IP 或 ip:port，没写端口用 default_port。返回 (targets, stats)，
+    targets 是 [(host, port), ...]，stats 是 {"dup": 去重数, "skip": 跳过数}。"""
+    targets, seen, stats = [], set(), {"dup": 0, "skip": 0}
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            host, port = _parse_candidate_line(line, default_port)
+            if host is None:
+                print(f"跳过非法行: {line}（{port}）", file=sys.stderr)
+                stats["skip"] += 1
+                continue
+            reason = skip_reason(ipaddress.ip_address(host))
+            if reason:
+                print(f"跳过{reason}地址: {host}", file=sys.stderr)
+                stats["skip"] += 1
+                continue
+            key = (host, port)
+            if key in seen:
+                stats["dup"] += 1
+                continue
+            seen.add(key)
+            targets.append(key)
     if stats["dup"]:
         print(f"去重：去掉 {stats['dup']} 个重复行", file=sys.stderr)
-    return ips, stats
+    return targets, stats
 
 
 def expand_cidr(net, limit=0):
@@ -276,22 +333,31 @@ def _sort_key(r):
     return (not r["ok"], ms is None, ms if ms is not None else 0)
 
 
-async def _scan(ips, timeout, retries, workers, quiet, jfp, results):
-    """asyncio 并发扫完 ips；每完成一个写一行 jsonl，并追加到共享的 results 列表。
+async def _scan(targets, timeout, retries, workers, quiet, jfp, results):
+    """workers 个固定 worker 消费队列；每完成一个写一行 jsonl，并追加到共享的 results 列表。
+    不再一次性建全部 Task：大段（/16）也不会因 Task 对象吃内存。
     中断（Ctrl-C）时，已验完的行已经在 results 里，调用方直接用它写汇总。"""
-    sem = asyncio.Semaphore(workers)
+    queue = asyncio.Queue()
+    for t in targets:
+        queue.put_nowait(t)
 
-    async def one(ip):
-        async with sem:
-            row = await check_one(ip, timeout, retries)
-        results.append(row)
-        jfp.write(json.dumps(row, ensure_ascii=False) + "\n")
-        jfp.flush()
-        if not quiet:
-            print(json.dumps(row, ensure_ascii=False), flush=True)
-        return row
+    async def worker():
+        while True:
+            try:
+                host, port = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                row = await check_one(host, port, timeout, retries)
+            finally:
+                queue.task_done()
+            results.append(row)
+            jfp.write(json.dumps(row, ensure_ascii=False) + "\n")
+            jfp.flush()
+            if not quiet:
+                print(json.dumps(row, ensure_ascii=False), flush=True)
 
-    await asyncio.gather(*(one(ip) for ip in ips))
+    await asyncio.gather(*(worker() for _ in range(workers)))
     return results
 
 
@@ -304,9 +370,12 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="只验前 N 个（0=全部；--scan-cidr 时指前 N 个主机地址）")
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="并发数，默认 50")
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="每次探测总超时秒数，默认 3")
+    ap.add_argument("--port", type=int, default=CLOUDFLARE_PORT,
+                    help="探测端口，默认 443；候选行没写端口时用这个")
     ap.add_argument("--force", action="store_true", help="允许单次盲扫超过 65536 个地址")
     ap.add_argument("--dry-run", action="store_true", help="只算地址数，不联网")
-    ap.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="超时/连接类失败重试次数，默认 1，0=不重试")
+    ap.add_argument("--retries", type=int, default=None,
+                    help="超时/连接类失败重试次数（默认：盲扫 0，候选模式 1；0=不重试）")
     ap.add_argument("--quiet", action="store_true", help="不逐行打印结果，只打汇总")
     ap.add_argument("--no-preflight", action="store_true", help="跳过跑前的探测链路预检")
     ap.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的输出文件")
@@ -317,12 +386,16 @@ def main():
         ap.error("--timeout 至少为 1 秒")
     if args.limit < 0:
         ap.error("--limit 不能为负数")
-    if args.retries < 0:
+    if not 1 <= args.port <= 65535:
+        ap.error("--port 须在 1–65535 之间")
+    # 盲扫默认不重试（死 IP 每个耗约 6.5 秒）；候选模式默认重试 1 次
+    retries = args.retries if args.retries is not None else (0 if args.scan_cidr else 1)
+    if retries < 0:
         ap.error("--retries 不能为负数")
 
     if args.candidates:
         try:
-            ips, _stats = load_candidates(args.candidates)
+            targets, _stats = load_candidates(args.candidates, args.port)
         except OSError as e:
             print(f"错误：读不到候选文件 {args.candidates}：{e}", file=sys.stderr)
             return 2
@@ -351,10 +424,11 @@ def main():
         ips, skipped = expand_cidr(net, limit=args.limit)
         if skipped:
             print(f"跳过保留/私有/CF 自家段地址：{skipped} 个", file=sys.stderr)
+        targets = [(ip, args.port) for ip in ips]
 
     if args.limit and mode == "candidates":
-        ips = ips[:args.limit]
-    print(f"模式={mode} 待验={len(ips)} 并发={args.workers} 超时={args.timeout}s", flush=True)
+        targets = targets[:args.limit]
+    print(f"模式={mode} 待验={len(targets)} 并发={args.workers} 超时={args.timeout}s", flush=True)
     if args.dry_run:
         print("dry-run：不联网，只算数。", flush=True)
         return 0
@@ -385,7 +459,7 @@ def main():
     results = []
     interrupted = False
     try:
-        asyncio.run(_scan(ips, args.timeout, args.retries,
+        asyncio.run(_scan(targets, args.timeout, retries,
                           args.workers, args.quiet, jfp, results=results))
     except KeyboardInterrupt:
         interrupted = True
@@ -398,8 +472,8 @@ def main():
     us_passed = [r for r in passed if r.get("us") is True]
     summary = {"mode": mode, "checked": len(results),
                "passed": len(passed), "us_passed": len(us_passed),
-               "passed_ips": [r["ip"] for r in passed],
-               "us_passed_ips": [r["ip"] for r in us_passed],
+               "passed_ips": [_fmt_target(r["ip"], r.get("port", 443)) for r in passed],
+               "us_passed_ips": [_fmt_target(r["ip"], r.get("port", 443)) for r in us_passed],
                "results": results, "interrupted": interrupted}
     try:
         with open(out_json, "w", encoding="utf-8") as f:
@@ -409,8 +483,8 @@ def main():
         return 2
     print(f"\n通过 {len(passed)}/{len(results)}，其中美国 {len(us_passed)}"
           f"{'（被中断，未跑完）' if interrupted else ''}，结果已写 {out_json}（逐行：{out_jsonl}）", flush=True)
-    print("通过的 IP：", [r["ip"] for r in passed], flush=True)
-    print("美国 IP：", [r["ip"] for r in us_passed], flush=True)
+    print("通过的 IP：", [_fmt_target(r["ip"], r.get("port", 443)) for r in passed], flush=True)
+    print("美国 IP：", [_fmt_target(r["ip"], r.get("port", 443)) for r in us_passed], flush=True)
     return 130 if interrupted else 0
 
 

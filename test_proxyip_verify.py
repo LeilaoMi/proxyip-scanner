@@ -23,8 +23,9 @@ _SPEC.loader.exec_module(pv)
 
 
 def _fake_probe(fields=None, error=None):
-    """造一个 _probe_once：成功时回给定的 trace fields，失败时回 error。"""
-    async def fake(host, timeout):
+    """造一个 _probe_once：成功时回给定的 trace fields，失败时回 error。
+    签名 (host, port, timeout)，与 _probe_once 一致。"""
+    async def fake(host, port, timeout):
         if error is not None:
             return False, None, True, error
         return True, {"fields": fields or {}, "probe_ms": 1}, False, None
@@ -50,7 +51,7 @@ class TestExitLoc(unittest.TestCase):
         pv._probe_once = _fake_probe(fields)
         pv._geo_lookup = lambda *a, **k: (_ for _ in ()).throw(
             AssertionError("不该调 ip-api"))
-        return asyncio.run(pv.check_one("203.0.113.7", 3, 0))
+        return asyncio.run(pv.check_one("203.0.113.7", 443, 3, 0))
 
     def test_loc_us_is_us(self):
         row = self._run_check({"ip": "203.0.113.7", "colo": "SJC", "loc": "US"})
@@ -80,7 +81,7 @@ class TestInterruptKeepsRows(unittest.TestCase):
         pv._probe_once = self._orig_probe
 
     def test_cancel_keeps_completed_rows(self):
-        async def fake_probe(host, timeout):
+        async def fake_probe(host, port, timeout):
             if host in ("203.0.113.1", "203.0.113.2"):
                 return True, {"fields": {"ip": host, "colo": "SJC",
                                          "loc": "US"}, "probe_ms": 1}, False, None
@@ -92,7 +93,8 @@ class TestInterruptKeepsRows(unittest.TestCase):
 
         async def run():
             task = asyncio.create_task(pv._scan(
-                ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"],
+                [("203.0.113.1", 443), ("203.0.113.2", 443),
+                 ("203.0.113.3", 443), ("203.0.113.4", 443)],
                 3, 0, 2, True, jfp, results=results))
             for _ in range(200):
                 if len(results) >= 2:
@@ -157,6 +159,220 @@ class TestNoGeoFlag(unittest.TestCase):
             with mock.patch.object(sys, "argv", argv):
                 with self.assertRaises(SystemExit):
                     pv.main()
+
+
+class TestCandidatePort(unittest.TestCase):
+    """候选行支持 ip:port；IPv6 带端口用 [::1]:8443；没写端口用默认端口。"""
+
+    def _load(self, text, default_port=443):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt",
+                                         delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            return pv.load_candidates(path, default_port)
+        finally:
+            os.unlink(path)
+
+    def test_plain_ip_uses_default_port(self):
+        targets, stats = self._load("1.2.3.4\n")
+        self.assertEqual(targets, [("1.2.3.4", 443)])
+        self.assertEqual(stats, {"dup": 0, "skip": 0})
+
+    def test_ip_port(self):
+        targets, stats = self._load("1.2.3.4:8443\n")
+        self.assertEqual(targets, [("1.2.3.4", 8443)])
+
+    def test_ipv6_bracket_port(self):
+        targets, stats = self._load("[2600::1]:8443\n")
+        self.assertEqual(targets, [("2600::1", 8443)])
+
+    def test_bare_ipv6_uses_default_port(self):
+        targets, stats = self._load("2600::1\n")
+        self.assertEqual(targets, [("2600::1", 443)])
+
+    def test_custom_default_port(self):
+        targets, stats = self._load("1.2.3.4\n", default_port=2053)
+        self.assertEqual(targets, [("1.2.3.4", 2053)])
+
+    def test_bad_port_skipped(self):
+        targets, stats = self._load("1.2.3.4:99999\n1.2.3.4:abc\n1.2.3.4:0\n")
+        self.assertEqual(targets, [])
+        self.assertEqual(stats["skip"], 3)
+
+    def test_cf_and_private_still_skipped(self):
+        targets, stats = self._load("104.16.0.1\n192.168.1.1\n")
+        self.assertEqual(targets, [])
+        self.assertEqual(stats["skip"], 2)
+
+
+class TestTraceStatus(unittest.TestCase):
+    """_parse_trace 验 HTTP 状态码：非 200 判失败。"""
+
+    def test_200_ok(self):
+        fields, err = pv._parse_trace(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n"
+            b"fl=1\nip=203.0.113.7\ncolo=SJC\nloc=US\n")
+        self.assertIsNone(err)
+        self.assertEqual(fields["colo"], "SJC")
+        self.assertEqual(fields["loc"], "US")
+
+    def test_404_fails(self):
+        fields, err = pv._parse_trace(
+            b"HTTP/1.1 404 Not Found\r\n\r\nfl=1\ncolo=SJC\nloc=US\n")
+        self.assertIsNone(fields)
+        self.assertIsNotNone(err)
+
+    def test_500_fails(self):
+        fields, err = pv._parse_trace(
+            b"HTTP/1.1 500 Internal Server Error\r\n\r\nfl=1\ncolo=SJC\n")
+        self.assertIsNone(fields)
+        self.assertIsNotNone(err)
+
+    def test_no_status_line_fails(self):
+        fields, err = pv._parse_trace(b"\r\n\r\nfl=1\ncolo=SJC\n")
+        self.assertIsNone(fields)
+        self.assertIsNotNone(err)
+
+
+class TestScanQueue(unittest.TestCase):
+    """_scan 用固定 worker 池消费队列：2000 个目标也不应同时建 2000 个 Task。"""
+
+    def setUp(self):
+        self._orig_probe = pv._probe_once
+
+    def tearDown(self):
+        pv._probe_once = self._orig_probe
+
+    def test_task_count_stays_bounded(self):
+        async def fake_probe(host, *args):
+            await asyncio.sleep(0.01)
+            return False, None, True, "timeout"
+        pv._probe_once = fake_probe
+        results = []
+        jfp = io.StringIO()
+        peak = [0]
+        stop = [False]
+
+        async def monitor():
+            while not stop[0]:
+                peak[0] = max(peak[0], len(asyncio.all_tasks()))
+                await asyncio.sleep(0.001)
+
+        async def run():
+            mon = asyncio.create_task(monitor())
+            try:
+                targets = [("198.51.%d.%d" % (i // 256, i % 256), 443)
+                           for i in range(2000)]
+                await pv._scan(targets, 3, 0, 50, True, jfp, results)
+            finally:
+                stop[0] = True
+                await mon
+
+        asyncio.run(run())
+        self.assertEqual(len(results), 2000)
+        self.assertLess(peak[0], 100, f"峰值 Task 数 {peak[0]}，应 < 100")
+
+
+class TestRetriesDefault(unittest.TestCase):
+    """--retries 默认：盲扫 0，候选模式 1；显式传参优先。"""
+
+    def _capture(self, mode, extra=None):
+        captured = {}
+
+        async def fake_scan(*args, **kwargs):
+            captured["retries"] = args[2]
+            captured["targets"] = args[0]
+
+        with tempfile.TemporaryDirectory() as d:
+            cand = os.path.join(d, "c.txt")
+            with open(cand, "w", encoding="utf-8") as f:
+                f.write("45.33.1.1\n")
+            out = os.path.join(d, "out.json")
+            if mode == "scan":
+                argv = ["proxyip-verify.py", "--scan-cidr", "192.0.2.0/30",
+                        "--out", out, "--no-preflight", "--quiet"]
+            else:
+                argv = ["proxyip-verify.py", "--candidates", cand,
+                        "--out", out, "--no-preflight", "--quiet"]
+            argv += (extra or [])
+            with mock.patch.object(pv, "_scan", fake_scan):
+                with mock.patch.object(sys, "argv", argv):
+                    pv.main()
+        return captured
+
+    def test_scan_cidr_default_retries_0(self):
+        self.assertEqual(self._capture("scan")["retries"], 0)
+
+    def test_candidates_default_retries_1(self):
+        self.assertEqual(self._capture("candidates")["retries"], 1)
+
+    def test_explicit_retries_wins(self):
+        self.assertEqual(
+            self._capture("scan", ["--retries", "2"])["retries"], 2)
+        self.assertEqual(
+            self._capture("candidates", ["--retries", "2"])["retries"], 2)
+
+
+class TestFmtTarget(unittest.TestCase):
+    """passed_ips 里非 443 记 ip:port，IPv6 记 [ip]:port；行里有 port 字段。"""
+
+    def setUp(self):
+        self._orig_probe = pv._probe_once
+
+    def tearDown(self):
+        pv._probe_once = self._orig_probe
+
+    def test_fmt(self):
+        self.assertEqual(pv._fmt_target("1.2.3.4", 443), "1.2.3.4")
+        self.assertEqual(pv._fmt_target("1.2.3.4", 8443), "1.2.3.4:8443")
+        self.assertEqual(pv._fmt_target("::1", 443), "::1")
+        self.assertEqual(pv._fmt_target("::1", 8443), "[::1]:8443")
+
+    def test_check_one_row_has_port(self):
+        pv._probe_once = _fake_probe(
+            {"ip": "203.0.113.7", "colo": "SJC", "loc": "US"})
+        row = asyncio.run(pv.check_one("203.0.113.7", 8443, 3, 0))
+        self.assertEqual(row["port"], 8443)
+        self.assertEqual(row["ip"], "203.0.113.7")
+
+
+class TestPassedIpsFormat(unittest.TestCase):
+    """汇总里 passed_ips / us_passed_ips：443 记裸 IP，非 443 记 ip:port。"""
+
+    def test_passed_ips_use_port(self):
+        async def fake_scan(*args, **kwargs):
+            results = kwargs.get("results")
+            if results is None and len(args) > 6 and isinstance(args[6], list):
+                results = args[6]
+            if results is None:
+                raise AssertionError("main 没有把共享 results 传给 _scan")
+            for ip, port in (("1.2.3.4", 443), ("1.2.3.4", 8443),
+                             ("::1", 8443)):
+                results.append({"ip": ip, "ok": True, "exit_ip": ip,
+                                "exit_colo": "SJC", "exit_loc": "US",
+                                "us": True, "port": port, "probe_ms": 1,
+                                "elapsed_ms": 1, "attempts": 1, "error": None})
+
+        with tempfile.TemporaryDirectory() as d:
+            cand = os.path.join(d, "c.txt")
+            with open(cand, "w", encoding="utf-8") as f:
+                f.write("45.33.1.1\n")
+            out = os.path.join(d, "out.json")
+            argv = ["proxyip-verify.py", "--candidates", cand, "--out", out,
+                    "--no-preflight", "--quiet"]
+            with mock.patch.object(pv, "_scan", fake_scan):
+                with mock.patch.object(sys, "argv", argv):
+                    rc = pv.main()
+            self.assertEqual(rc, 0)
+            with open(out, encoding="utf-8") as f:
+                summary = json.load(f)
+            self.assertEqual(summary["passed"], 3)
+            self.assertEqual(summary["us_passed"], 3)
+            self.assertEqual(summary["passed_ips"],
+                             ["1.2.3.4", "1.2.3.4:8443", "[::1]:8443"])
+            self.assertEqual(summary["us_passed_ips"],
+                             ["1.2.3.4", "1.2.3.4:8443", "[::1]:8443"])
 
 
 if __name__ == "__main__":
