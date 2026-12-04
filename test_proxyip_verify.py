@@ -598,16 +598,64 @@ class TestResume(unittest.TestCase):
     def test_resume_ignores_non_target_rows(self):
         with tempfile.TemporaryDirectory() as d:
             old = [self._row("9.9.9.9"), self._row("45.33.1.1")]
-            rc, targets, out, _j = self._run_main_resume(
+            rc, targets, out, out_jsonl = self._run_main_resume(
                 d, "45.33.1.1\n45.33.1.2\n", jsonl_rows=old)
             self.assertEqual(rc, 0)
             # 9.9.9.9 不在本次目标里，不应导致 45.33.1.2 被误跳
             self.assertEqual(targets, [("45.33.1.2", 443)])
-            # 汇总按全部行算，9.9.9.9 那行也在里面
+            # 汇总只算本次目标：9.9.9.9 不进汇总；.jsonl 本身只追加不删，那行还在
+            with open(out, encoding="utf-8") as f:
+                summary = json.load(f)
+            self.assertEqual(summary["checked"], 2)
+            self.assertNotIn("9.9.9.9", summary["passed_ips"])
+            with open(out_jsonl, encoding="utf-8") as f:
+                self.assertEqual(len(f.read().splitlines()), 3)
+
+    def test_resume_retry_failed_reverifies_failed(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = [self._row("45.33.1.1", ok=True, us=True),
+                   self._row("45.33.1.2", ok=False, us=False)]
+            # 45.33.1.1 通过（跳过），45.33.1.2 失败（重验，这次通过），45.33.1.3 新的
+            rc, targets, out, out_jsonl = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n45.33.1.3\n", jsonl_rows=old,
+                extra=["--retry-failed"],
+                make_rows={("45.33.1.2", 443): self._row("45.33.1.2", ok=True, us=True),
+                          ("45.33.1.3", 443): self._row("45.33.1.3", ok=True, us=False)})
+            self.assertEqual(rc, 0)
+            # 只跳过通过的 45.33.1.1，失败的 45.33.1.2 重验
+            self.assertEqual(targets, [("45.33.1.2", 443), ("45.33.1.3", 443)])
+            # .jsonl 只追加：旧 2 行 + 新 2 行 = 4 行（旧失败行还在文件里）
+            with open(out_jsonl, encoding="utf-8") as f:
+                self.assertEqual(len(f.read().splitlines()), 4)
+            # 汇总：同一个 (ip, port) 以最新一行为准，45.33.1.2 只算一次、且是新通过的那行
             with open(out, encoding="utf-8") as f:
                 summary = json.load(f)
             self.assertEqual(summary["checked"], 3)
-            self.assertIn("9.9.9.9", summary["passed_ips"])
+            self.assertEqual(summary["passed"], 3)
+            self.assertEqual(summary["passed_ips"],
+                             ["45.33.1.1", "45.33.1.2", "45.33.1.3"])
+
+    def test_resume_without_retry_failed_still_skips_failed(self):
+        # 不加 --retry-failed 时，失败行照样跳过（行为不变）
+        with tempfile.TemporaryDirectory() as d:
+            old = [self._row("45.33.1.1", ok=False, us=False)]
+            rc, targets, _o, _j = self._run_main_resume(
+                d, "45.33.1.1\n45.33.1.2\n", jsonl_rows=old)
+            self.assertEqual(rc, 0)
+            self.assertEqual(targets, [("45.33.1.2", 443)])
+
+    def test_retry_failed_without_resume_rejected(self):
+        # --retry-failed 须与 --resume 一起用，单用报错
+        with tempfile.TemporaryDirectory() as d:
+            cand = os.path.join(d, "c.txt")
+            with open(cand, "w", encoding="utf-8") as f:
+                f.write("45.33.1.1\n")
+            out = os.path.join(d, "out.json")
+            argv = ["proxyip-verify.py", "--candidates", cand, "--out", out,
+                    "--no-preflight", "--quiet", "--retry-failed"]
+            with mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit):
+                    pv.main()
 
     def test_resume_empty_and_corrupt_jsonl_does_not_crash(self):
         with tempfile.TemporaryDirectory() as d:
