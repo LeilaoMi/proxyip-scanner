@@ -23,6 +23,11 @@ TLS 验主机名那步就过不去，直接判失败；如果它只是个普通�
 的 `/check` 接口一样（TCP → TLS → HTTP → 验响应），区别只是探测点从
 Workers 换成了扫描机本机直连。
 
+注意：本机直连只证明这个 IP 从扫描机的位置能把 HTTPS 中转到 CF，不代表
+Workers 机房的 IP 连它也一样通。CF 没公布的段里、由 CF 宣告的地址
+（比如 BYOIP）可能在这里通过、到 Workers 的 `connect()` 被拒。上生产前，
+最好抽一批用 Workers 复验一遍。
+
 ## 环境要求
 
 - Python 3.10+，只用标准库（asyncio + ssl），不用装任何包。
@@ -57,7 +62,8 @@ python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
 | `--out 文件` | `proxyip-verified.json` | 汇总 JSON 输出路径 |
 | `--limit N` | 0（全部） | 只验前 N 个 |
 | `--workers N` | 50 | 并发数（asyncio） |
-| `--timeout 秒` | 3 | 每次探测总共限 3 秒（连接、发请求、读取共用） |
+| `--timeout 秒` | 3 | 每次探测总共限 3 秒（连接、发请求、读取共用）；可写小数，如 2.5 |
+| `--control-ip IP` | `107.148.118.151` | 预检的对照 IP（已知通过的）；失效了用 `--control-ip` 换一个 |
 | `--port 端口` | 443 | 探测端口；候选行没写端口时用这个 |
 | `--retries N` | 盲扫 0，候选 1 | 只对超时 / 连接类错误重试 |
 | `--force` | 关 | 允许单次盲扫超过 65536 个地址 |

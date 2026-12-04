@@ -40,7 +40,15 @@ CF_RANGES = [
 ]
 # Cloudflare DNS 段（1.1.1.0/24、1.0.0.0/24），同样跳过
 CF_DNS_RANGES = ["1.0.0.0/24", "1.1.1.0/24"]
-_CF_NETS = [ipaddress.ip_network(c) for c in CF_RANGES + CF_DNS_RANGES]
+# Cloudflare 公布的 IPv6 段，见 https://www.cloudflare.com/ips-v6/
+# （2026-12-05 对照官方页核实；DNS 的 2606:4700:4700::/48 在 2606:4700::/32 里面，不用单列）
+CF_RANGES_V6 = [
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+    "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29",
+    "2c0f:f248::/32",
+]
+_CF_NETS = [ipaddress.ip_network(c)
+            for c in CF_RANGES + CF_DNS_RANGES + CF_RANGES_V6]
 # 读 trace 响应时最多读的字节数（trace 只有几百字节，设上限防慢速 drip）
 READ_LIMIT = 65536
 READ_CHUNK = 4096
@@ -50,7 +58,8 @@ _ssl_ctx.check_hostname = True
 
 
 def _is_cf_range(ip):
-    return ip.version == 4 and any(ip in net for net in _CF_NETS)
+    # v4 地址 in v6 网络会抛 TypeError，只比同版本的
+    return any(ip.version == net.version and ip in net for net in _CF_NETS)
 
 
 def skip_reason(ip):
@@ -202,16 +211,16 @@ async def check_one(host, port, timeout, retries):
     return row
 
 
-async def preflight(timeout):
+async def preflight(timeout, control_ip=CONTROL_IP):
     """预检探测链路。返回 (status, detail)：
     ok=链路通、对照片过；warn=直连 trace 通但对照未通过；down=直连 trace 不通。"""
     ok, _res, _retry, err = await _probe_once(CLOUDFLARE_HOST, CLOUDFLARE_PORT, timeout)
     if not ok:
         return "down", f"直连 {CLOUDFLARE_HOST} 的 trace 不通：{err}"
-    ok2, _res2, _retry2, err2 = await _probe_once(CONTROL_IP, CLOUDFLARE_PORT, timeout)
+    ok2, _res2, _retry2, err2 = await _probe_once(control_ip, CLOUDFLARE_PORT, timeout)
     if ok2:
-        return "ok", f"对照 {CONTROL_IP} 通过（探测链路正常）"
-    return "warn", f"对照 {CONTROL_IP} 未通过（{err2}），直连 trace 正常"
+        return "ok", f"对照 {control_ip} 通过（探测链路正常）"
+    return "warn", f"对照 {control_ip} 未通过（{err2}），直连 trace 正常"
 
 
 def count_hosts(net):
@@ -369,7 +378,10 @@ def main():
     ap.add_argument("--out", default="proxyip-verified.json", help="结果 JSON 输出路径")
     ap.add_argument("--limit", type=int, default=0, help="只验前 N 个（0=全部；--scan-cidr 时指前 N 个主机地址）")
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="并发数，默认 50")
-    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="每次探测总超时秒数，默认 3")
+    ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                    help="每次探测总超时秒数，默认 3；可写小数，如 2.5")
+    ap.add_argument("--control-ip", default=CONTROL_IP,
+                    help=f"预检的对照 IP，默认 {CONTROL_IP}")
     ap.add_argument("--port", type=int, default=CLOUDFLARE_PORT,
                     help="探测端口，默认 443；候选行没写端口时用这个")
     ap.add_argument("--force", action="store_true", help="允许单次盲扫超过 65536 个地址")
@@ -441,7 +453,8 @@ def main():
         return 2
 
     if not args.no_preflight:
-        status, detail = asyncio.run(preflight(args.timeout))
+        status, detail = asyncio.run(
+            preflight(args.timeout, control_ip=args.control_ip))
         if status == "down":
             print(f"错误：预检失败，{detail}。本轮未开始。", file=sys.stderr)
             return 3

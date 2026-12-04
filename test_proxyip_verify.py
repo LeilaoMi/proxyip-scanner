@@ -8,6 +8,7 @@
 import asyncio
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import sys
@@ -373,6 +374,111 @@ class TestPassedIpsFormat(unittest.TestCase):
                              ["1.2.3.4", "1.2.3.4:8443", "[::1]:8443"])
             self.assertEqual(summary["us_passed_ips"],
                              ["1.2.3.4", "1.2.3.4:8443", "[::1]:8443"])
+
+
+class TestTimeoutFloat(unittest.TestCase):
+    """--timeout 接受小数（如 2.5 秒）。"""
+
+    def _capture_timeout(self, timeout_arg):
+        captured = {}
+
+        async def fake_scan(*args, **kwargs):
+            captured["timeout"] = args[1]
+
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out.json")
+            argv = ["proxyip-verify.py", "--scan-cidr", "192.0.2.0/30",
+                    "--timeout", timeout_arg, "--out", out,
+                    "--no-preflight", "--quiet"]
+            with mock.patch.object(pv, "_scan", fake_scan):
+                with mock.patch.object(sys, "argv", argv):
+                    pv.main()
+        return captured.get("timeout")
+
+    def test_float_timeout_accepted(self):
+        self.assertEqual(self._capture_timeout("2.5"), 2.5)
+
+    def test_int_timeout_still_works(self):
+        self.assertEqual(self._capture_timeout("3"), 3)
+
+
+class TestCfIpv6Skip(unittest.TestCase):
+    """CF 公布的 IPv6 段进跳过表（以 cloudflare.com/ips-v6 官方页为准，2026-12-05 核实）。"""
+
+    CF_V6_SAMPLES = [
+        "2400:cb00::1", "2606:4700::1", "2803:f800::1", "2405:b500::1",
+        "2405:8100::1", "2a06:98c0::1", "2c0f:f248::1",
+    ]
+
+    def test_cf_ipv6_ranges_skipped(self):
+        for sample in self.CF_V6_SAMPLES:
+            with self.subTest(ip=sample):
+                self.assertEqual(
+                    pv.skip_reason(ipaddress.ip_address(sample)), "CF 自家段")
+
+    def test_cf_dns_v6_covered_by_2606_4700(self):
+        # 2606:4700:4700::/48 在 2606:4700::/32 里面，不用单列
+        self.assertEqual(
+            pv.skip_reason(ipaddress.ip_address("2606:4700:4700::1111")),
+            "CF 自家段")
+
+    def test_non_cf_ipv6_not_skipped(self):
+        self.assertIsNone(pv.skip_reason(ipaddress.ip_address("2600::1")))
+
+    def test_cf_ipv4_still_skipped(self):
+        self.assertEqual(
+            pv.skip_reason(ipaddress.ip_address("104.16.0.1")), "CF 自家段")
+        self.assertIsNone(pv.skip_reason(ipaddress.ip_address("8.8.8.8")))
+
+
+class TestControlIp(unittest.TestCase):
+    """--control-ip 让预检的对照 IP 可覆盖（默认 107.148.118.151）。"""
+
+    def _run_main(self, extra):
+        recorded = {}
+
+        async def fake_preflight(timeout, control_ip=None):
+            recorded["timeout"] = timeout
+            recorded["control_ip"] = control_ip
+            return ("ok", "fake")
+
+        async def fake_scan(*args, **kwargs):
+            return None
+
+        with tempfile.TemporaryDirectory() as d:
+            cand = os.path.join(d, "c.txt")
+            with open(cand, "w", encoding="utf-8") as f:
+                f.write("45.33.1.1\n")
+            out = os.path.join(d, "out.json")
+            argv = ["proxyip-verify.py", "--candidates", cand, "--out", out,
+                    "--quiet"] + extra
+            with mock.patch.object(pv, "preflight", fake_preflight):
+                with mock.patch.object(pv, "_scan", fake_scan):
+                    with mock.patch.object(sys, "argv", argv):
+                        pv.main()
+        return recorded
+
+    def test_control_ip_passed_to_preflight(self):
+        rec = self._run_main(["--control-ip", "203.0.113.99"])
+        self.assertEqual(rec["control_ip"], "203.0.113.99")
+
+    def test_control_ip_default(self):
+        rec = self._run_main([])
+        self.assertEqual(rec["control_ip"], pv.CONTROL_IP)
+
+    def test_preflight_probes_control_ip(self):
+        calls = []
+
+        async def fake_probe(host, port, timeout):
+            calls.append(host)
+            return True, {"fields": {"ip": host, "colo": "SJC", "loc": "US"},
+                          "probe_ms": 1}, False, None
+
+        with mock.patch.object(pv, "_probe_once", fake_probe):
+            status, _detail = asyncio.run(
+                pv.preflight(3, control_ip="203.0.113.99"))
+        self.assertEqual(status, "ok")
+        self.assertEqual(calls, [pv.CLOUDFLARE_HOST, "203.0.113.99"])
 
 
 if __name__ == "__main__":
