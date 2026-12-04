@@ -336,6 +336,35 @@ def count_cidr(net, limit=0):
     return count, skipped
 
 
+def _load_resume_rows(path):
+    """读已有 .jsonl，返回 (rows, seen)：rows 是合法的行，seen 是已验过的 (ip, port) 集合。
+    文件不存在、空文件、坏行（非 JSON、缺 ip、ip 不是字符串）都跳过，不抛异常。"""
+    rows, seen = [], set()
+    try:
+        f = open(path, encoding="utf-8")
+    except OSError:
+        return rows, seen
+    with f:
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(row, dict) or not isinstance(row.get("ip"), str):
+                continue
+            rows.append(row)
+            port = row.get("port", CLOUDFLARE_PORT)
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                port = CLOUDFLARE_PORT
+            seen.add((row["ip"], port))
+    return rows, seen
+
+
 def _sort_key(r):
     # 通过在前；同组内按探测耗时从小到大；无探测耗时的排在同组最后（未知≠最快）
     ms = r.get("probe_ms")
@@ -391,6 +420,8 @@ def main():
     ap.add_argument("--quiet", action="store_true", help="不逐行打印结果，只打汇总")
     ap.add_argument("--no-preflight", action="store_true", help="跳过跑前的探测链路预检")
     ap.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的输出文件")
+    ap.add_argument("--resume", action="store_true",
+                    help="断点续跑：读已有 .jsonl，跳过已验过的目标，追加写")
     args = ap.parse_args()
     if args.workers < 1:
         ap.error("--workers 至少为 1")
@@ -440,14 +471,26 @@ def main():
 
     if args.limit and mode == "candidates":
         targets = targets[:args.limit]
+
+    out_json = args.out
+    out_jsonl = (out_json[:-5] + ".jsonl") if out_json.endswith(".json") else (out_json + ".jsonl")
+    # --resume：读已有 .jsonl，跳过已验过的目标（只跳过本次目标里已有的）
+    prior_rows = []
+    if args.resume and not args.dry_run:
+        prior_rows, seen = _load_resume_rows(out_jsonl)
+        if prior_rows:
+            kept = [t for t in targets if t not in seen]
+            print(f"断点续跑：{out_jsonl} 已有 {len(prior_rows)} 行，"
+                  f"跳过已验过的 {len(targets) - len(kept)} 个，"
+                  f"剩余 {len(kept)} 个待验", flush=True)
+            targets = kept
+
     print(f"模式={mode} 待验={len(targets)} 并发={args.workers} 超时={args.timeout}s", flush=True)
     if args.dry_run:
         print("dry-run：不联网，只算数。", flush=True)
         return 0
 
-    out_json = args.out
-    out_jsonl = (out_json[:-5] + ".jsonl") if out_json.endswith(".json") else (out_json + ".jsonl")
-    if os.path.exists(out_json) and not args.overwrite:
+    if os.path.exists(out_json) and not args.overwrite and not args.resume:
         print(f"错误：输出文件已存在 {out_json}，不会静默覆盖。"
               f"换一个 --out，或确认后加 --overwrite。", file=sys.stderr)
         return 2
@@ -464,7 +507,8 @@ def main():
             print(f"预检通过：{detail}", flush=True)
 
     try:
-        jfp = open(out_jsonl, "w", encoding="utf-8")
+        # --resume 时追加写，不截断已有 .jsonl
+        jfp = open(out_jsonl, "a" if args.resume else "w", encoding="utf-8")
     except OSError as e:
         print(f"错误：写不到 {out_jsonl}：{e}", file=sys.stderr)
         return 2
@@ -480,21 +524,23 @@ def main():
     finally:
         jfp.close()
 
-    results.sort(key=_sort_key)
-    passed = [r for r in results if r["ok"]]
+    # --resume 时汇总按新旧全部行合并重算；interrupted 仍按本次运行算
+    all_rows = prior_rows + results
+    all_rows.sort(key=_sort_key)
+    passed = [r for r in all_rows if r["ok"]]
     us_passed = [r for r in passed if r.get("us") is True]
-    summary = {"mode": mode, "checked": len(results),
+    summary = {"mode": mode, "checked": len(all_rows),
                "passed": len(passed), "us_passed": len(us_passed),
                "passed_ips": [_fmt_target(r["ip"], r.get("port", 443)) for r in passed],
                "us_passed_ips": [_fmt_target(r["ip"], r.get("port", 443)) for r in us_passed],
-               "results": results, "interrupted": interrupted}
+               "results": all_rows, "interrupted": interrupted}
     try:
         with open(out_json, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
     except OSError as e:
         print(f"错误：写不到 {out_json}：{e}（逐行结果仍在 {out_jsonl}）", file=sys.stderr)
         return 2
-    print(f"\n通过 {len(passed)}/{len(results)}，其中美国 {len(us_passed)}"
+    print(f"\n通过 {len(passed)}/{len(all_rows)}，其中美国 {len(us_passed)}"
           f"{'（被中断，未跑完）' if interrupted else ''}，结果已写 {out_json}（逐行：{out_jsonl}）", flush=True)
     print("通过的 IP：", [_fmt_target(r["ip"], r.get("port", 443)) for r in passed], flush=True)
     print("美国 IP：", [_fmt_target(r["ip"], r.get("port", 443)) for r in us_passed], flush=True)
