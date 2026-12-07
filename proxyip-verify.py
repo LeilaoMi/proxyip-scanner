@@ -556,6 +556,16 @@ def _txt_line(r):
     return f"{addr}#{loc}"
 
 
+def _contained_path(base_dir, name):
+    """把输出文件名落在 base_dir 里：相对路径按 base_dir 拼，解析符号链接后
+    必须仍在 base_dir 下（防 ../ 穿出去写到别处）。越界抛 ValueError。"""
+    base = os.path.realpath(base_dir)
+    target = os.path.realpath(os.path.join(base, name))
+    if os.path.commonpath([base, target]) != base:
+        raise ValueError(f"输出路径 {name!r} 不在 {base} 目录下")
+    return target
+
+
 def _out_paths(out_json):
     base = out_json[:-5] if out_json.endswith(".json") else out_json
     return out_json, base + ".jsonl", base + ".txt"
@@ -815,15 +825,18 @@ def main():
     try:
         with open(out_json, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
-        with open(out_txt, "w", encoding="utf-8") as f:
+        out_dir = os.path.dirname(os.path.realpath(out_json))
+        txt_path = _contained_path(out_dir, os.path.basename(out_txt))
+        with open(txt_path, "w", encoding="utf-8") as f:
             f.write("".join(_txt_line(r) + "\n" for r in txt_rows))
         if args.expand24:
             nets24 = _expand24(passed)
-            with open(args.expand24, "w", encoding="utf-8") as f:
+            nets_path = _contained_path(out_dir, args.expand24)
+            with open(nets_path, "w", encoding="utf-8") as f:
                 f.write("".join(n + "\n" for n in nets24))
             print(f"邻段清单：{len(nets24)} 个 /24 已写 {args.expand24}（只生成，未扫描）",
                   flush=True)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"错误：写输出失败：{e}（逐行结果仍在 {out_jsonl}）", file=sys.stderr)
         return 2
     print(f"\n通过 {len(passed)}/{len(all_rows)}，其中美国 {len(us_passed)}"

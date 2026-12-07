@@ -86,7 +86,7 @@ python3 proxyip-verify.py --scan-cidr 45.32.0.0/16 --dry-run
 | `--confirm N` | 0 | 通过的再复验 N 轮，每轮都过才进 `passed`；`probe_ms` 取中位数 |
 | `--confirm-interval 秒` | 5 | 复验每轮之间隔几秒 |
 | `--country 列表` | — | `.txt` 只留这些出口国家（如 `US,JP`）；JSON 汇总不受影响 |
-| `--expand24 文件` | — | 把通过的 IPv4 所在 /24 写进文件（只生成清单，不扫描），可直接喂 `--cidr-file` |
+| `--expand24 文件` | — | 把通过的 IPv4 所在 /24 写进文件（只生成清单，不扫描），可直接喂 `--cidr-file`；路径相对 `--out` 所在目录，不能跳出该目录 |
 | `--limit N` | 0（全部） | 候选模式只验前 N 个目标；盲扫时指每个段的前 N 个地址 |
 | `--workers N` | 50 | 并发数（asyncio）；验候选可以开到 200–500 |
 | `--timeout 秒` | 3 | 每次探测总共限这么久（连接、发请求、读取共用）；可写小数 |

@@ -192,11 +192,16 @@ class TestOutputs(unittest.TestCase):
     def test_expand24(self):
         rows = [_row("45.33.1.1"), _row("45.33.1.200", 8443), _row("45.34.2.3"),
                 _row("2600::1"), _row("45.35.0.1", ok=False)]
-        d = tempfile.mkdtemp()
-        nets_file = os.path.join(d, "n.txt")
-        rc, d2, out = self._run(rows, ["--expand24", nets_file])
-        with open(nets_file, encoding="utf-8") as f:
+        rc, d, out = self._run(rows, ["--expand24", "n.txt"])
+        self.assertEqual(rc, 0)
+        # 相对路径落在 --out 所在目录
+        with open(os.path.join(d, "n.txt"), encoding="utf-8") as f:
             self.assertEqual(f.read().splitlines(), ["45.33.1.0/24", "45.34.2.0/24"])
+
+    def test_expand24_cannot_escape_out_dir(self):
+        rc, d, out = self._run([_row("45.33.1.1")], ["--expand24", "../escape.txt"])
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(d), "escape.txt")))
 
     def test_cidr_file_accepts_expand24_output(self):
         captured = {}
