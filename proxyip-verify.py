@@ -831,10 +831,10 @@ def main():
             f.write("".join(_txt_line(r) + "\n" for r in txt_rows))
         if args.expand24:
             nets24 = _expand24(passed)
-            nets_path = _contained_path(out_dir, args.expand24)
+            nets_path = _contained_path(out_dir, os.path.basename(args.expand24))
             with open(nets_path, "w", encoding="utf-8") as f:
                 f.write("".join(n + "\n" for n in nets24))
-            print(f"邻段清单：{len(nets24)} 个 /24 已写 {args.expand24}（只生成，未扫描）",
+            print(f"邻段清单：{len(nets24)} 个 /24 已写 {nets_path}（只生成，未扫描）",
                   flush=True)
     except (OSError, ValueError) as e:
         print(f"错误：写输出失败：{e}（逐行结果仍在 {out_jsonl}）", file=sys.stderr)

@@ -200,8 +200,9 @@ class TestOutputs(unittest.TestCase):
 
     def test_expand24_cannot_escape_out_dir(self):
         rc, d, out = self._run([_row("45.33.1.1")], ["--expand24", "../escape.txt"])
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 0)
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(d), "escape.txt")))
+        self.assertTrue(os.path.exists(os.path.join(d, "escape.txt")))
 
     def test_cidr_file_accepts_expand24_output(self):
         captured = {}
