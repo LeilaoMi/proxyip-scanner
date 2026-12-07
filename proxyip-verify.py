@@ -619,7 +619,7 @@ def main():
     ap.add_argument("--expand24", default=None, metavar="FILE",
                     help="把通过的 IPv4 所在 /24 段写进 FILE（只生成清单，不扫描）")
     ap.add_argument("--force", action="store_true", help="允许单次盲扫超过 65536 个地址")
-    ap.add_argument("--dry-run", action="store_true", help="只算目标数，不联网")
+    ap.add_argument("--dry-run", action="store_true", help="只算目标数，不探测（来源是 URL 时仍会下载列表）")
     ap.add_argument("--retries", type=int, default=None,
                     help="超时/连接类失败重试次数（默认：盲扫 0，候选模式 1；0=不重试）")
     ap.add_argument("--quiet", action="store_true", help="不逐行打印结果，只打汇总")
@@ -700,7 +700,7 @@ def main():
                 print(f"跳过保留/私有/CF 自家段地址：{skipped} 个", file=sys.stderr)
             print(f"模式={mode} 待验={n * len(ports)} 端口={','.join(map(str, ports))} "
                   f"并发={args.workers} 超时={args.timeout}s", flush=True)
-            print("dry-run：不联网，只算数。", flush=True)
+            print("dry-run：不探测，只算数。", flush=True)
             return 0
         targets, seen, skipped = [], set(), 0
         for net in nets:
@@ -733,7 +733,7 @@ def main():
     print(f"模式={mode} 待验={len(targets)} 端口={','.join(map(str, ports))} "
           f"并发={args.workers} 超时={args.timeout}s", flush=True)
     if args.dry_run:
-        print("dry-run：不联网，只算数。", flush=True)
+        print("dry-run：不探测，只算数。", flush=True)
         return 0
 
     if os.path.exists(out_json) and not args.overwrite and not args.resume:

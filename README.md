@@ -52,7 +52,7 @@ python3 proxyip-verify.py --candidates seeds.txt --ports common \
 python3 proxyip-verify.py --scan-cidr 44.33.1.0/24 --out trial.json
 python3 proxyip-verify.py --cidr-file neighbors.txt --ports 443,8443 --out fission.json
 
-# 只算目标数，不联网
+# 只算目标数，不探测
 python3 proxyip-verify.py --scan-cidr 45.32.0.0/16 --dry-run
 ```
 
@@ -93,7 +93,7 @@ python3 proxyip-verify.py --scan-cidr 45.32.0.0/16 --dry-run
 | `--control-ip IP` | `107.148.118.151` | 预检的对照 IP（已知通过的）；失效了换一个 |
 | `--retries N` | 盲扫 0，候选 1 | 只对超时 / 连接类错误重试 |
 | `--force` | 关 | 允许单次盲扫超过 65536 个目标（地址 × 端口） |
-| `--dry-run` | 关 | 只算目标数，不联网 |
+| `--dry-run` | 关 | 只算目标数，不探测（来源是 URL 时仍会下载列表） |
 | `--no-preflight` | 关 | 跳过跑前的探测链路预检 |
 | `--overwrite` | 关 | 允许覆盖已存在的输出文件 |
 | `--resume` | 关 | 断点续跑：读已有 .jsonl，跳过已验过的目标，追加写（见下） |
