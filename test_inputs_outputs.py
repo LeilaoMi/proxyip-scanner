@@ -349,6 +349,28 @@ class TestReviewFixes(unittest.TestCase):
         self.assertEqual(captured["n"], 4)
         self.assertIn("待验=4", out.getvalue())
 
+    def test_adjacent_cidrs_keep_every_host(self):
+        # 相邻段合并后 hosts() 会丢掉 /31 的两端地址：每段各自展开再去重
+        captured = {}
+
+        async def fake_scan(*args, **kwargs):
+            captured["t"] = sorted(args[0])
+
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["proxyip-verify.py", "--scan-cidr", "45.33.1.0/31",
+                    "--scan-cidr", "45.33.1.2/31", "--port", "443",
+                    "--out", os.path.join(d, "o.json"), "--no-preflight", "--quiet"]
+            with mock.patch.object(pv, "_scan", fake_scan), \
+                    mock.patch.object(sys, "argv", argv):
+                pv.main()
+            out = io.StringIO()
+            argv[-2:] = ["--dry-run"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", out):
+                pv.main()
+        self.assertEqual([ip for ip, _ in captured["t"]],
+                         ["45.33.1.0", "45.33.1.1", "45.33.1.2", "45.33.1.3"])
+        self.assertIn("待验=4", out.getvalue())
+
     def test_duplicate_big_cidr_not_refused(self):
         with tempfile.TemporaryDirectory() as d:
             argv = ["proxyip-verify.py", "--scan-cidr", "45.32.0.0/16",

@@ -725,12 +725,16 @@ def main():
             print("错误：没有可扫的段", file=sys.stderr)
             return 2
         mode = "scan-cidr"
-        # 没有 --limit 时先合并重叠/重复的段；有 --limit 时保留「每段前 N 个」语义，靠去重
-        if not args.limit:
-            nets = [n for v in (4, 6) for n in ipaddress.collapse_addresses(
-                [x for x in nets if x.version == v])]
-        upper = sum(min(count_hosts(n), args.limit) if args.limit else count_hosts(n)
-                    for n in nets) * len(ports)
+        # 每段各自展开再按 (地址, 端口) 去重；不能先合并相邻段，
+        # 否则 hosts() 会丢掉 /31、/32 与段边界上显式要的地址。完全相同的段只留一份。
+        nets = list(dict.fromkeys(nets))
+        if args.limit:
+            upper = sum(min(count_hosts(n), args.limit) for n in nets)
+        else:
+            # 上界：重叠段合并后的地址总数（主机地址一定落在其中），重复段不重复计
+            upper = sum(n.num_addresses for v in (4, 6) for n in ipaddress.collapse_addresses(
+                [x for x in nets if x.version == v]))
+        upper *= len(ports)
         targets = None
         skipped = 0
         if upper <= SCAN_CAP * 16:
