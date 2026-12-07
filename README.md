@@ -46,7 +46,7 @@ python3 proxyip-verify.py --candidates https://example.com/all.txt \
 
 # 只要美国出口的纯文本清单，并把通过 IP 所在的 /24 列出来（只列，不扫）
 python3 proxyip-verify.py --candidates seeds.txt --ports common \
-  --country US --expand24 neighbors.txt --out seeds.json
+  --country US --expand24 neighbors.txt --out seeds-verified.json
 
 # 盲扫段（可写多次 --scan-cidr，或 --cidr-file 读清单）
 python3 proxyip-verify.py --scan-cidr 44.33.1.0/24 --out trial.json
@@ -103,8 +103,9 @@ python3 proxyip-verify.py --scan-cidr 45.32.0.0/16 --dry-run
 ### 怎么找到更多 ProxyIP
 
 随机盲扫基本白跑：已知 ProxyIP 很稀疏，平均一个 /24 里才一两个。产出高的做法是
-「种子 → 邻段」：先拿公开列表或测绘平台导出的 IP 当候选（`--ports common`，
-约四成可用 IP 不在 443 上），用 `--expand24` 列出命中 IP 所在的 /24，再在
+「种子 → 邻段」：先拿公开列表或测绘平台导出的 IP 当候选（`--ports common`：
+以 2026-12-07 的 zip.cm.edu.kg/all.txt 为例，10968 条 `(IP, 端口)` 里有 4653 条不是 443；
+各端口的实际通过率尚未实测），用 `--expand24` 列出命中 IP 所在的 /24，再在
 允许扫描的机器上用 `--cidr-file` 扫这些邻段。
 
 ### 断点续跑（--resume）
@@ -158,7 +159,9 @@ python3 proxyip-verify.py --scan-cidr 44.33.1.0/24 --out trial.json --resume --r
 汇总里的 `passed_ips` / `us_passed_ips`：443 端口的记裸 IP，非 443 的记
 `ip:port`（IPv6 记 `[ip]:port`），拿去当 Worker 上游时直接照这个写。
 
-单次通过只是快照，要稳定的用 `--confirm 2` 以上。
+单次通过只是快照，要稳定的用 `--confirm 2` 以上；开了复验，只有跑满轮数且每轮都过的才进 `passed` / `.txt` / 邻段清单，中途被中断的不算。
+
+跑之前会检查输出：`.json` / `.jsonl` / `.txt` / 邻段文件彼此不能同名，也不能是输入文件（比如 `--candidates seeds.txt --out seeds.json` 会被拒，因为 `.txt` 会盖掉输入）；任一个已存在都要 `--overwrite`（`--resume` 时汇总、逐行、纯文本放行）。
 
 ### 美国口径
 

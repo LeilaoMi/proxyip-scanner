@@ -19,6 +19,7 @@ import json
 import os
 import re
 import ssl
+import statistics
 import sys
 import time
 from itertools import islice
@@ -520,9 +521,8 @@ async def _confirm(rows, timeout, rounds, workers, interval):
         await asyncio.gather(*(worker() for _ in range(min(workers, len(targets)) or 1)))
     for r in targets:
         r["stable"] = r["confirm_ok"] == r["confirm_total"]
-        s = sorted(samples[id(r)])
-        if s:
-            r["probe_ms"] = s[len(s) // 2]
+        if samples[id(r)]:
+            r["probe_ms"] = round(statistics.median(samples[id(r)]))
     return rows
 
 
@@ -569,6 +569,48 @@ def _contained_path(base_dir, name):
 def _out_paths(out_json):
     base = out_json[:-5] if out_json.endswith(".json") else out_json
     return out_json, base + ".jsonl", base + ".txt"
+
+
+def _blind_targets(nets, limit, ports):
+    """把段展开成去重后的 [(ip, port)]（同一个 (ip, port) 只留一次）。返回 (targets, skipped)。"""
+    targets, seen, skipped = [], set(), 0
+    for net in nets:
+        ips, s = expand_cidr(net, limit=limit)
+        skipped += s
+        for ip in ips:
+            for p in ports:
+                if (ip, p) not in seen:
+                    seen.add((ip, p))
+                    targets.append((ip, p))
+    return targets, skipped
+
+
+def _check_output_paths(outputs, inputs, overwrite, resume):
+    """跑之前检查输出路径：彼此不能重名、不能是输入文件；已存在的要 --overwrite
+    （--resume 时汇总 / 纯文本 / 逐行文件本来就要续写，放行）。
+    outputs 是 {名字: 路径}，inputs 是输入来源列表（URL 和 - 忽略）。返回错误文字或 None。"""
+    real = {}
+    for name, path in outputs.items():
+        rp = os.path.realpath(path)
+        for other, orp in real.items():
+            if orp == rp:
+                return f"{name} 和 {other} 是同一个文件 {path}，会互相覆盖"
+        real[name] = rp
+    for src in inputs:
+        if src == "-" or src.startswith(("http://", "https://")):
+            continue
+        rs = os.path.realpath(src)
+        for name, rp in real.items():
+            if rp == rs:
+                return f"{name} 输出 {outputs[name]} 就是输入文件 {src}，会被覆盖；换一个 --out"
+    if not overwrite:
+        for name, path in outputs.items():
+            if resume and name in ("汇总", "逐行", "纯文本"):
+                continue
+            if os.path.exists(path):
+                return (f"输出文件已存在 {path}，不会静默覆盖。"
+                        f"换一个 --out，或确认后加 --overwrite。")
+    return None
 
 
 def _load_cidrs(values, files):
@@ -682,35 +724,39 @@ def main():
         if not nets:
             print("错误：没有可扫的段", file=sys.stderr)
             return 2
-        per_net = [min(count_hosts(n), args.limit) if args.limit else count_hosts(n)
-                   for n in nets]
-        total = sum(per_net) * len(ports)
+        mode = "scan-cidr"
+        # 没有 --limit 时先合并重叠/重复的段；有 --limit 时保留「每段前 N 个」语义，靠去重
+        if not args.limit:
+            nets = [n for v in (4, 6) for n in ipaddress.collapse_addresses(
+                [x for x in nets if x.version == v])]
+        upper = sum(min(count_hosts(n), args.limit) if args.limit else count_hosts(n)
+                    for n in nets) * len(ports)
+        targets = None
+        skipped = 0
+        if upper <= SCAN_CAP * 16:
+            # 规模可控：直接展开成去重后的 (地址, 端口)，上限 / dry-run / 实扫同一口径
+            targets, skipped = _blind_targets(nets, args.limit, ports)
+            total = len(targets)
+        else:
+            total = upper
         if total > SCAN_CAP and not args.force:
-            print(f"拒绝：本次共 {total} 个目标（地址×端口），超过单次上限 {SCAN_CAP}。"
+            print(f"拒绝：本次共 {total} 个目标（去重后的地址×端口），超过单次上限 {SCAN_CAP}。"
                   f"请缩小范围、减少端口，或加 --force。", file=sys.stderr)
             return 2
-        mode = "scan-cidr"
-        if args.dry_run:
-            n = skipped = 0
+        if args.dry_run and targets is None:
+            n = 0
             for net in nets:
-                c, s = count_cidr(net, limit=args.limit)
+                c, s_ = count_cidr(net, limit=args.limit)
                 n += c
-                skipped += s
+                skipped += s_
             if skipped:
                 print(f"跳过保留/私有/CF 自家段地址：{skipped} 个", file=sys.stderr)
-            print(f"模式={mode} 待验={n * len(ports)} 端口={','.join(map(str, ports))} "
+            print(f"模式={mode} 待验≤{n * len(ports)} 端口={','.join(map(str, ports))} "
                   f"并发={args.workers} 超时={args.timeout}s", flush=True)
             print("dry-run：不探测，只算数。", flush=True)
             return 0
-        targets, seen, skipped = [], set(), 0
-        for net in nets:
-            ips, s = expand_cidr(net, limit=args.limit)
-            skipped += s
-            for ip in ips:
-                for p in ports:
-                    if (ip, p) not in seen:
-                        seen.add((ip, p))
-                        targets.append((ip, p))
+        if targets is None:
+            targets, skipped = _blind_targets(nets, args.limit, ports)
         if skipped:
             print(f"跳过保留/私有/CF 自家段地址：{skipped} 个", file=sys.stderr)
 
@@ -736,9 +782,17 @@ def main():
         print("dry-run：不探测，只算数。", flush=True)
         return 0
 
-    if os.path.exists(out_json) and not args.overwrite and not args.resume:
-        print(f"错误：输出文件已存在 {out_json}，不会静默覆盖。"
-              f"换一个 --out，或确认后加 --overwrite。", file=sys.stderr)
+    out_dir = os.path.dirname(os.path.realpath(out_json))
+    txt_path = _contained_path(out_dir, os.path.basename(out_txt))
+    nets_path = (_contained_path(out_dir, os.path.basename(args.expand24))
+                 if args.expand24 else None)
+    outputs = {"汇总": out_json, "逐行": out_jsonl, "纯文本": txt_path}
+    if nets_path:
+        outputs["邻段"] = nets_path
+    err = _check_output_paths(outputs, (args.candidates or []) + (args.cidr_file or []),
+                              args.overwrite, args.resume)
+    if err:
+        print(f"错误：{err}", file=sys.stderr)
         return 2
 
     if not args.no_preflight:
@@ -795,14 +849,15 @@ def main():
             interrupted = True
             print("\n复验被中断，按已有结果写汇总。", file=sys.stderr)
 
-    all_rows.sort(key=_sort_key)
-
     def _is_passed(r):
         if not r.get("ok"):
             return False
-        if args.confirm and "stable" in r:
-            return r["stable"]
+        if args.confirm:
+            # 开了复验：必须跑满指定轮数且全过；没复验到（被中断）一律不算
+            return r.get("stable") is True and r.get("confirm_total") == args.confirm
         return True
+
+    all_rows.sort(key=lambda r: (not _is_passed(r),) + _sort_key(r))
 
     passed = [r for r in all_rows if _is_passed(r)]
     us_passed = [r for r in passed if r.get("us") is True]
@@ -825,13 +880,10 @@ def main():
     try:
         with open(out_json, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
-        out_dir = os.path.dirname(os.path.realpath(out_json))
-        txt_path = _contained_path(out_dir, os.path.basename(out_txt))
         with open(txt_path, "w", encoding="utf-8") as f:
             f.write("".join(_txt_line(r) + "\n" for r in txt_rows))
         if args.expand24:
             nets24 = _expand24(passed)
-            nets_path = _contained_path(out_dir, os.path.basename(args.expand24))
             with open(nets_path, "w", encoding="utf-8") as f:
                 f.write("".join(n + "\n" for n in nets24))
             print(f"邻段清单：{len(nets24)} 个 /24 已写 {nets_path}（只生成，未扫描）",

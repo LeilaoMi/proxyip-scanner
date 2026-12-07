@@ -5,6 +5,7 @@
 """
 import asyncio
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -266,6 +267,112 @@ class TestConfirm(unittest.TestCase):
                 summary = json.load(f)
         self.assertEqual(summary["passed_ips"], ["45.33.1.1"])
         self.assertEqual(summary["confirm_rounds"], 2)
+
+
+class TestReviewFixes(unittest.TestCase):
+    """CodeRabbit 审出来的问题：输出互相覆盖、覆盖输入、复验被中断、偶数中位数、
+    重复段计数、排序口径。"""
+
+    def _main(self, d, argv_tail, fake_scan=None, cand_name="c.txt"):
+        cand = _write(d, cand_name, "45.33.1.1\n")
+
+        async def default_scan(*args, **kwargs):
+            kwargs["results"].extend([_row("45.33.1.1")])
+
+        argv = ["proxyip-verify.py", "--candidates", cand,
+                "--no-preflight", "--quiet"] + argv_tail
+        with mock.patch.object(pv, "_scan", fake_scan or default_scan), \
+                mock.patch.object(sys, "argv", argv):
+            return pv.main()
+
+    def test_expand24_same_as_jsonl_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "run.json")
+            self.assertEqual(self._main(d, ["--out", out, "--expand24", "run.jsonl"]), 2)
+            self.assertFalse(os.path.exists(out))
+
+    def test_txt_output_would_clobber_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "seeds.json")
+            rc = self._main(d, ["--out", out], cand_name="seeds.txt")
+            self.assertEqual(rc, 2)
+            with open(os.path.join(d, "seeds.txt"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "45.33.1.1\n")
+
+    def test_existing_txt_needs_overwrite(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "o.json")
+            _write(d, "o.txt", "old\n")
+            self.assertEqual(self._main(d, ["--out", out]), 2)
+            self.assertEqual(self._main(d, ["--out", out, "--overwrite"]), 0)
+
+    def test_confirm_interrupted_scan_passes_nothing(self):
+        async def scan_then_interrupt(*args, **kwargs):
+            kwargs["results"].extend([_row("45.33.1.1")])
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "o.json")
+            rc = self._main(d, ["--out", out, "--confirm", "2"], scan_then_interrupt)
+            self.assertEqual(rc, 130)
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["passed_ips"], [])
+            with open(os.path.join(d, "o.txt"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "")
+
+    def test_even_median(self):
+        async def probe(host, port, timeout):
+            return True, {"fields": {}, "probe_ms": 30}, False, None
+
+        rows = [_row("45.33.1.1", ms=10)]
+        with mock.patch.object(pv, "_probe_once", probe):
+            asyncio.run(pv._confirm(rows, 3, 1, 5, 0))
+        self.assertEqual(rows[0]["probe_ms"], 20)
+
+    def test_duplicate_cidr_counted_once(self):
+        captured = {}
+
+        async def fake_scan(*args, **kwargs):
+            captured["n"] = len(args[0])
+
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["proxyip-verify.py", "--scan-cidr", "45.33.1.0/30",
+                    "--scan-cidr", "45.33.1.0/30", "--ports", "443,8443",
+                    "--out", os.path.join(d, "o.json"), "--no-preflight", "--quiet"]
+            with mock.patch.object(pv, "_scan", fake_scan), \
+                    mock.patch.object(sys, "argv", argv):
+                pv.main()
+            out = io.StringIO()
+            argv[-2:] = ["--dry-run"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", out):
+                pv.main()
+        self.assertEqual(captured["n"], 4)
+        self.assertIn("待验=4", out.getvalue())
+
+    def test_duplicate_big_cidr_not_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["proxyip-verify.py", "--scan-cidr", "45.32.0.0/16",
+                    "--scan-cidr", "45.32.0.0/16", "--dry-run"]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(sys, "stdout", io.StringIO()):
+                self.assertEqual(pv.main(), 0)
+
+    def test_unstable_sorted_after_stable(self):
+        async def fake_scan(*args, **kwargs):
+            kwargs["results"].extend([_row("45.33.1.1", ms=1), _row("45.33.1.2", ms=50)])
+
+        async def probe(host, port, timeout):
+            if host == "45.33.1.1":
+                return False, None, True, "TimeoutError"
+            return True, {"fields": {}, "probe_ms": 50}, False, None
+
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "o.json")
+            with mock.patch.object(pv, "_probe_once", probe):
+                self._main(d, ["--out", out, "--confirm", "1"], fake_scan)
+            with open(out, encoding="utf-8") as f:
+                res = json.load(f)["results"]
+        self.assertEqual([r["ip"] for r in res], ["45.33.1.2", "45.33.1.1"])
 
 
 if __name__ == "__main__":
