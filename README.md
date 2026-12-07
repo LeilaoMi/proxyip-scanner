@@ -30,49 +30,83 @@ Workers 机房的 IP 连它也一样通。CF 没公布的段里、由 CF 宣告�
 
 ## 环境要求
 
-- Python 3.10+，只用标准库（asyncio + ssl），不用装任何包。
+- Python 3.10+，只用标准库（asyncio + ssl + urllib），不用装任何包。
 - 一台能直接对外联网的机器（能直连任意 IP 的 443 端口）。一次性海外小鸡 / 容器
   就行，家里宽带、办公室网络、生产服务器不适合。
 
 ## 用法
 
 ```bash
-# 验一批现成候选 IP（每行一个 IP 或 ip:port，IPv6 带端口写 [::1]:8443）
+# 验一批现成候选（文件、URL 或 - 读 stdin；可写多次 --candidates）
 python3 proxyip-verify.py --candidates us-candidates.txt --out us-verified.json
 
-# 验一批非 443 端口的候选（候选行没写端口的用 --port）
-python3 proxyip-verify.py --candidates alt-ports.txt --port 8443 --out alt.json
+# 直接喂公开列表，没写端口的 IP 按常用的 6 个端口各验一次，通过的再复验 2 轮
+python3 proxyip-verify.py --candidates https://example.com/all.txt \
+  --ports common --confirm 2 --out pub.json
 
-# 盲扫一个段（一个 /24 = 254 个地址）
+# 只要美国出口的纯文本清单，并把通过 IP 所在的 /24 列出来（只列，不扫）
+python3 proxyip-verify.py --candidates seeds.txt --ports common \
+  --country US --expand24 neighbors.txt --out seeds-verified.json
+
+# 盲扫段（可写多次 --scan-cidr，或 --cidr-file 读清单）
 python3 proxyip-verify.py --scan-cidr 44.33.1.0/24 --out trial.json
+python3 proxyip-verify.py --cidr-file neighbors.txt --ports 443,8443 --out fission.json
 
-# 只算地址数，不联网
+# 只算目标数，不探测
 python3 proxyip-verify.py --scan-cidr 45.32.0.0/16 --dry-run
-
-# 只验前 200 个候选
-python3 proxyip-verify.py --candidates us-candidates.txt --limit 200
 ```
+
+### 候选格式
+
+每行一个，常见公开列表的写法都能直接读：
+
+```
+1.2.3.4
+1.2.3.4:8443
+1.2.3.4:443#US 备注随便写
+1.2.3.4#US
+1.2.3.4,2053,US,AS12345      # CSV：第一列 IP，第二列是数字就当端口
+1.2.3.4 8443                 # 空白分隔同理
+[2001:db8::1]:2096#US        # IPv6 带端口
+```
+
+`#` 和 `//` 开头的行是注释。写了端口的行只验那个端口；没写端口的按 `--ports` 展开。
+域名不收（先自己解析成 IP）；保留 / 私有 / CF 自家段一律跳过；`(IP, 端口)` 去重。
 
 ### 参数
 
 | 参数 | 默认值 | 说明 |
 | ---- | ------ | ---- |
-| `--candidates 文件` | — | 候选 IP 文件，每行一个 IP |
-| `--scan-cidr CIDR` | — | 要盲扫的段，如 `44.33.1.0/24` |
-| `--out 文件` | `proxyip-verified.json` | 汇总 JSON 输出路径 |
-| `--limit N` | 0（全部） | 只验前 N 个 |
-| `--workers N` | 50 | 并发数（asyncio） |
-| `--timeout 秒` | 3 | 每次探测总共限 3 秒（连接、发请求、读取共用）；可写小数，如 2.5 |
-| `--control-ip IP` | `107.148.118.151` | 预检的对照 IP（已知通过的）；失效了用 `--control-ip` 换一个 |
-| `--port 端口` | 443 | 探测端口；候选行没写端口时用这个 |
+| `--candidates 来源` | — | 候选来源：文件、`-`（stdin）、http(s) URL；可写多次 |
+| `--scan-cidr CIDR` | — | 要盲扫的段，如 `44.33.1.0/24`；可写多次 |
+| `--cidr-file 来源` | — | 段清单，每行一个 CIDR（文件或 URL）；可写多次 |
+| `--out 文件` | `proxyip-verified.json` | 汇总 JSON 路径；同名 `.jsonl`、`.txt` 一起写 |
+| `--ports 列表` | `443` | 没写端口的候选按这些端口各验一次；逗号分隔，或 `common`（443,8443,2053,2083,2087,2096） |
+| `--port 端口` | — | 旧参数，等同 `--ports 端口`；不能和 `--ports` 一起用 |
+| `--confirm N` | 0 | 通过的再复验 N 轮，每轮都过才进 `passed`；`probe_ms` 取中位数 |
+| `--confirm-interval 秒` | 5 | 复验每轮之间隔几秒 |
+| `--country 列表` | — | `.txt` 只留这些出口国家（如 `US,JP`）；JSON 汇总不受影响 |
+| `--expand24 文件` | — | 把通过的 IPv4 所在 /24 写进文件（只生成清单，不扫描），可直接喂 `--cidr-file`；只取文件名，写在 `--out` 所在目录 |
+| `--limit N` | 0（全部） | 候选模式只验前 N 个目标；盲扫时指每个段的前 N 个地址 |
+| `--workers N` | 50 | 并发数（asyncio）；验候选可以开到 200–500 |
+| `--timeout 秒` | 3 | 每次探测总共限这么久（连接、发请求、读取共用）；可写小数 |
+| `--control-ip IP` | `107.148.118.151` | 预检的对照 IP（已知通过的）；失效了换一个 |
 | `--retries N` | 盲扫 0，候选 1 | 只对超时 / 连接类错误重试 |
-| `--force` | 关 | 允许单次盲扫超过 65536 个地址 |
-| `--dry-run` | 关 | 只算地址数，不联网；耗时随地址数涨（/12 约 12 秒） |
+| `--force` | 关 | 允许单次盲扫超过 65536 个目标（地址 × 端口） |
+| `--dry-run` | 关 | 只算目标数，不探测（来源是 URL 时仍会下载列表） |
 | `--no-preflight` | 关 | 跳过跑前的探测链路预检 |
 | `--overwrite` | 关 | 允许覆盖已存在的输出文件 |
 | `--resume` | 关 | 断点续跑：读已有 .jsonl，跳过已验过的目标，追加写（见下） |
 | `--retry-failed` | 关 | 与 `--resume` 一起用：续跑时只跳过通过的行，失败的重验（见下） |
 | `--quiet` | 关 | 只打汇总，不逐行打印 |
+
+### 怎么找到更多 ProxyIP
+
+随机盲扫基本白跑：已知 ProxyIP 很稀疏，平均一个 /24 里才一两个。产出高的做法是
+「种子 → 邻段」：先拿公开列表或测绘平台导出的 IP 当候选（`--ports common`：
+以 2026-12-07 的 zip.cm.edu.kg/all.txt 为例，10968 条 `(IP, 端口)` 里有 4653 条不是 443；
+各端口的实际通过率尚未实测），用 `--expand24` 列出命中 IP 所在的 /24，再在
+允许扫描的机器上用 `--cidr-file` 扫这些邻段。
 
 ### 断点续跑（--resume）
 
@@ -110,33 +144,38 @@ python3 proxyip-verify.py --scan-cidr 44.33.1.0/24 --out trial.json --resume --r
 
 ## 输出
 
-- `<out>.json`：汇总，键有 `mode`、`checked`、`passed`、`us_passed`、`passed_ips`、
-  `us_passed_ips`、`results`、`interrupted`。`results` 数组通过的在前、同组内按探测耗时从小到大排。
+- `<out>.json`：汇总，键有 `mode`、`ports`、`checked`、`passed`、`us_passed`、
+  `confirm_rounds`、`passed_by_loc`、`passed_by_port`、`passed_ips`、`us_passed_ips`、
+  `results`、`interrupted`。`results` 通过的在前、同组内按探测耗时从小到大排。
 - `<out>.jsonl`：逐行 JSON，每验完一个追加一行，中途被杀也丢不了已验完的。
+- `<out>.txt`：通过的目标，一行一个 `ip:port#出口国家`，按耗时排；和常见公开列表同格式，
+  可以直接再喂回 `--candidates`。用 `--country` 过滤。
 
-每行结果的字段：`ip`、`port`、`ok`、`exit_ip`（trace 里 CF 看到的出口 IP）、
-`exit_colo`（CF 边缘节点）、`exit_loc`（trace 里 `loc=` 的国家码）、
-`us`（出口在美国：`loc=` 是 `US` 为 true，否则 false；没有 `loc=` 时为 null）、
-`probe_ms`、`elapsed_ms`（总耗时，含重试）、`attempts`、`error`。
+每行结果的字段：`ip`、`port`、`ok`、`exit_ip`（trace 里 CF 看到的来源 IP，也就是
+中转出口）、`exit_colo`（CF 边缘节点）、`exit_loc`（出口 IP 的国家码）、`us`、
+`probe_ms`、`elapsed_ms`（总耗时，含重试）、`attempts`、`error`；开了 `--confirm`
+的通过行另有 `confirm_ok`、`confirm_total`、`stable`。
 
 汇总里的 `passed_ips` / `us_passed_ips`：443 端口的记裸 IP，非 443 的记
 `ip:port`（IPv6 记 `[ip]:port`），拿去当 Worker 上游时直接照这个写。
 
-通过的 IP 按探测耗时排，快的更优。单次通过只是快照，长期稳不稳要多测几次。
+单次通过只是快照，要稳定的用 `--confirm 2` 以上；开了复验，只有跑满轮数且每轮都过的才进 `passed` / `.txt` / 邻段清单，中途被中断的不算。
+
+跑之前会检查输出：`.json` / `.jsonl` / `.txt` / 邻段文件彼此不能同名，也不能是输入文件（比如 `--candidates seeds.txt --out seeds.json` 会被拒，因为 `.txt` 会盖掉输入）；任一个已存在都要 `--overwrite`（`--resume` 时汇总、逐行、纯文本放行）。
 
 ### 美国口径
 
-这里的“美国”是指出口在美国：trace 里 `loc=` 是 `US` 才算美国，记进
-`us_passed_ips`。`loc=` 是 CF 边缘节点的国家码，Worker 上游真正落地看的是
-出口，不是候选 IP 自身的位置。不再查候选 IP 自身的定位，不调任何第三方定位
-服务。没有 `loc=` 的 `us` 为 `null`，不算也不否认。
+`/cdn-cgi/trace` 里的 `ip=` 是 CF 看到的来源地址（中转的出口），`loc=` 是 CF
+对这个地址的定位国家码，不是边缘节点所在国（边缘节点看 `colo=`）。`loc=US`
+记为美国出口，进 `us_passed_ips`。很多中转走 IPv6 出口，`loc=` 照样有。不调任何
+第三方定位服务。没有 `loc=` 的 `us` 为 `null`。
 
 ## 安全
 
 - 只在有权扫描的一次性机器上跑，用完删机。跑之前先看那家服务商的使用条款，很多禁扫，
   滥用投诉可能导致机器甚至账号被封。
 - 别在家里宽带、生产服务器上跑。
-- 并发保持默认（50），一次只扫一个段。一个 /24 不到一分钟，一个 /16 是几小时的活，拆开跑。
+- 盲扫时并发保持默认（50），一次只扫一批段。一个 /24 不到一分钟，一个 /16 是几小时的活，拆开跑。
   扫描用固定 worker 池消费队列，不一次性建全部任务，大段也不会因任务对象吃内存。
 - 每次跑之前脚本先预检探测链路：直连 `speed.cloudflare.com` 拿一次 trace，
   再用已知通过的对照 IP 走一遍候选探测。直连通、对照未通过时只警告，继续跑。直连 trace 不通直接退出（exit 3），
