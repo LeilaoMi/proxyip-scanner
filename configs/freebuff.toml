@@ -1,27 +1,35 @@
-# Freebuff 用 proxyip-scanner 实跑时的参数记录
+# Freebuff + proxyip-scanner · 实跑参数记录
 # 时间：2026-12-16 至 2026-12-30（北京时间，UTC+8）
 # 扫描器提交：b69cd66bb40d34adc55a853d04c3a641864c04dc
 #
-# 说明：proxyip-verify.py 不读配置文件。这个文件是参数清单和复现模板，
-# 键名对应命令行里同名的长参数（下划线换成连字符，前面加 --）。
+# 说明：proxyip-verify.py 不读配置文件。这个文件记两类参数，键名分开：
+# 1. 扫描器参数：下划线换成连字符就是命令行长参数（前面加 --）。命令见每节注释。
+# 2. 调度层参数：一律带 sched_ 前缀，由外层调度代码使用，扫描器没有对应参数；
+#    每节写清这些值怎么变成一条扫描器命令。
+#
+# 上限口径：扫描器单次盲扫最多 65,536 个地址（SCAN_CAP，不含 --force）。
+# 只扫 443 时一个 /24 算 254 个地址，单次最多 258 个 /24；
+# 本文件所有批次都拆到单次不超过 150 个 /24（38,100 个地址），不吃满上限。
 
 version = 1
 owner = "Freebuff"
 scanner_commit = "b69cd66bb40d34adc55a853d04c3a641864c04dc"
 
 # 1) 邻段盲扫：种子命中的 /24 的 ±1 邻段，只扫 443
-#    python3 proxyip-verify.py --cidr-file batch.txt --ports 443 --timeout 2 \
-#      --workers 500 --quiet --out <out>.json
+#    python3 proxyip-verify.py --cidr-file part.txt --ports 443 --timeout 2 \
+#      --workers 500 --quiet --out part.json
 [blind_neighbor_scan]
 ports = 443
 timeout = 2
 workers = 500
 confirm = 0
-batch_cidr_max = 300   # 每批最多 300 个 /24，一批跑完落盘再跑下一批
+sched_batch_cidr_total = 300   # 一个逻辑批次的 /24 数
+sched_split_runs = 2           # 拆成 2 次扫描器调用，每次 150 个 /24 = 38,100 个地址
+sched_max_cidr_per_run = 150   # 单次上限；硬顶是 258 个 /24，这里留余量
 
 # 2) 盲扫通过后复验：再确认 2 轮，抖动剔掉
 #    python3 proxyip-verify.py --candidates cand.txt --timeout 3 --workers 300 \
-#      --confirm 2 --confirm-interval 2 --quiet --out <out>.json
+#      --confirm 2 --confirm-interval 2 --retries 1 --quiet --out confirm.json
 [candidate_confirm]
 timeout = 3
 workers = 300
@@ -29,28 +37,35 @@ confirm = 2
 confirm_interval = 2
 retries = 1
 
-# 3) 第 3 周发现批次：每批 125 个 /24，一天 8 批（planner 500 + control 500 个 /24/天）
+# 3) 第 3 周发现批次：调度层取 125 个 /24，分 4 片并发，每片一条扫描命令
+#    python3 proxyip-verify.py --cidr-file shard.txt --ports 443 --timeout 2 \
+#      --workers 300 --quiet --out shard.json
+#    复验用第 2 节的参数，每片再发一条：
+#    python3 proxyip-verify.py --candidates cand.txt --timeout 3 --workers 300 \
+#      --confirm 2 --confirm-interval 2 --retries 1 --out confirm.json
 [discover_batch]
-batch_size = 125
 port = 443
-shards = 4             # 目标分 4 片，每片一次扫描器进程
-workers = 300          # 每片扫描并发
 timeout = 2
+workers = 300
 confirm = 2
-confirm_workers = 300
-confirm_timeout = 3
 confirm_interval = 2
 retries = 1
+sched_batch_size = 125         # 每批 /24 数
+sched_shards = 4               # 分几片并发跑
+sched_confirm_workers = 300    # 复验并发，进复验命令的 --workers
+sched_confirm_timeout = 3      # 复验超时，进复验命令的 --timeout
 
-# 4) 已进池地址定检（active / watch）
+# 4) 已进池地址定检（active / watch）：调度层按片下发，每片一条
+#    python3 proxyip-verify.py --candidates pool.txt --ports 443 --timeout 3 \
+#      --workers 600 --confirm 2 --confirm-interval 2 --retries 1 --out recheck.json
 [pool_recheck]
 port = 443
-shards = 4
-workers = 600
 timeout = 3
+workers = 600
 confirm = 2
 confirm_interval = 2
 retries = 1
+sched_shards = 4
 
 # 5) 预检对照
 [preflight]
