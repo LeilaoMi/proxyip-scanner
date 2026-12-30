@@ -1,0 +1,58 @@
+# Freebuff 用 proxyip-scanner 实跑时的参数记录
+# 时间：2026-12-16 至 2026-12-30（北京时间，UTC+8）
+# 扫描器提交：b69cd66bb40d34adc55a853d04c3a641864c04dc
+#
+# 说明：proxyip-verify.py 不读配置文件。这个文件是参数清单和复现模板，
+# 键名对应命令行里同名的长参数（下划线换成连字符，前面加 --）。
+
+version = 1
+owner = "Freebuff"
+scanner_commit = "b69cd66bb40d34adc55a853d04c3a641864c04dc"
+
+# 1) 邻段盲扫：种子命中的 /24 的 ±1 邻段，只扫 443
+#    python3 proxyip-verify.py --cidr-file batch.txt --ports 443 --timeout 2 \
+#      --workers 500 --quiet --out <out>.json
+[blind_neighbor_scan]
+ports = 443
+timeout = 2
+workers = 500
+confirm = 0
+batch_cidr_max = 300   # 每批最多 300 个 /24，一批跑完落盘再跑下一批
+
+# 2) 盲扫通过后复验：再确认 2 轮，抖动剔掉
+#    python3 proxyip-verify.py --candidates cand.txt --timeout 3 --workers 300 \
+#      --confirm 2 --confirm-interval 2 --quiet --out <out>.json
+[candidate_confirm]
+timeout = 3
+workers = 300
+confirm = 2
+confirm_interval = 2
+retries = 1
+
+# 3) 第 3 周发现批次：每批 125 个 /24，一天 8 批（planner 500 + control 500 个 /24/天）
+[discover_batch]
+batch_size = 125
+port = 443
+shards = 4             # 目标分 4 片，每片一次扫描器进程
+workers = 300          # 每片扫描并发
+timeout = 2
+confirm = 2
+confirm_workers = 300
+confirm_timeout = 3
+confirm_interval = 2
+retries = 1
+
+# 4) 已进池地址定检（active / watch）
+[pool_recheck]
+port = 443
+shards = 4
+workers = 600
+timeout = 3
+confirm = 2
+confirm_interval = 2
+retries = 1
+
+# 5) 预检对照
+[preflight]
+# 扫描器默认对照 IP；它失效时换一个已知通过的
+control_ip = "107.148.118.151"
